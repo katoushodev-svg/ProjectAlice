@@ -1,0 +1,109 @@
+package com.projectalice.backend.audit.infrastructure.persistence.dynamodb;
+
+import com.projectalice.backend.audit.domain.AuditEventType;
+import com.projectalice.backend.audit.domain.AuditOutbox;
+import com.projectalice.backend.audit.domain.AuditOutboxStatus;
+import com.projectalice.backend.audit.domain.AuditSequence;
+import com.projectalice.backend.audit.infrastructure.AuditTableNames;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.Put;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
+import software.amazon.awssdk.services.dynamodb.model.Update;
+
+/** Infrastructure-only builder for Audit Sequence + Outbox transaction actions. */
+public final class DynamoDbAuditActionFactory {
+    private final DynamoDbClient client;
+    private final AuditTableNames tableNames;
+
+    public DynamoDbAuditActionFactory(DynamoDbClient client, AuditTableNames tableNames) {
+        this.client = Objects.requireNonNull(client);
+        this.tableNames = Objects.requireNonNull(tableNames);
+    }
+
+    public List<TransactWriteItem> actions(
+            String userId,
+            String operationId,
+            String correlationId,
+            AuditEventType eventType,
+            Instant occurredAt) {
+        AuditSequence current = strongCurrentSequence(userId);
+        long sequence = current == null ? 1L : current.nextSequence();
+
+        AuditOutbox outbox = new AuditOutbox(
+                UUID.randomUUID().toString(),
+                userId,
+                sequence,
+                eventType.name(),
+                "INFO",
+                occurredAt,
+                1,
+                "{\"operationId\":\"" + operationId
+                        + "\",\"correlationId\":\"" + correlationId + "\"}",
+                AuditOutboxStatus.PENDING,
+                0,
+                null,
+                null,
+                0,
+                null,
+                null,
+                occurredAt);
+
+        TransactWriteItem sequenceAction;
+        if (current == null) {
+            AuditSequence initial = new AuditSequence(userId, 1L, 1L);
+            Put put = Put.builder()
+                    .tableName(tableNames.coordinationTableName())
+                    .item(DynamoDbAuditMapper.sequenceItem(initial))
+                    .conditionExpression("attribute_not_exists(pk) AND attribute_not_exists(sk)")
+                    .build();
+            sequenceAction = TransactWriteItem.builder().put(put).build();
+        } else {
+            Update update = Update.builder()
+                    .tableName(tableNames.coordinationTableName())
+                    .key(DynamoDbAuditKeys.sequenceKey(userId))
+                    .updateExpression("SET #lastSequence = :next, #version = :nextVersion")
+                    .conditionExpression("#lastSequence = :current AND #version = :version")
+                    .expressionAttributeNames(Map.of(
+                            "#lastSequence", "lastSequence",
+                            "#version", "version"))
+                    .expressionAttributeValues(Map.of(
+                            ":next", n(sequence),
+                            ":nextVersion", n(current.version() + 1),
+                            ":current", n(current.lastSequence()),
+                            ":version", n(current.version())))
+                    .build();
+            sequenceAction = TransactWriteItem.builder().update(update).build();
+        }
+
+        Put outboxPut = Put.builder()
+                .tableName(tableNames.coordinationTableName())
+                .item(DynamoDbAuditMapper.outboxItem(outbox))
+                .conditionExpression("attribute_not_exists(pk) AND attribute_not_exists(sk)")
+                .build();
+
+        return List.of(sequenceAction, TransactWriteItem.builder().put(outboxPut).build());
+    }
+
+    private AuditSequence strongCurrentSequence(String userId) {
+        Map<String, AttributeValue> item = client.getItem(GetItemRequest.builder()
+                .tableName(tableNames.coordinationTableName())
+                .key(DynamoDbAuditKeys.sequenceKey(userId))
+                .consistentRead(true)
+                .build()).item();
+        return item == null || item.isEmpty()
+                ? null
+                : DynamoDbAuditMapper.toSequence(item);
+    }
+
+    private static AttributeValue n(long value) {
+        return AttributeValue.builder().n(Long.toString(value)).build();
+    }
+}

@@ -885,6 +885,8 @@ Phase 1でProvisioned Capacity、Auto ScalingまたはReserved Capacityを設定
 | Environment Variable | Local Value | Description |
 |---|---|---|
 | `ALICE_DYNAMODB_TABLE_NAME` | `project-alice-conversation-local` | Conversation Table |
+| `ALICE_AUDIT_EVENT_DYNAMODB_TABLE_NAME` | `project-alice-audit-event-local` | Audit Event Table |
+| `ALICE_AUDIT_COORDINATION_DYNAMODB_TABLE_NAME` | `project-alice-audit-coordination-local` | Audit Coordination Table |
 | `ALICE_DYNAMODB_ENDPOINT` | `http://localhost:8000` | DynamoDB Local Endpoint |
 | `AWS_REGION` | `ap-northeast-1` | Local SDK Configuration |
 | `AWS_ACCESS_KEY_ID` | `local` | Local Dummy Credential |
@@ -1456,8 +1458,15 @@ Memory Table（Phase 2、新規）
 ├── Guard / Reset Point
 ├── Usage Trace
 ├── Deletion / Restore / Relation Review
-├── Idempotency / Durable Intent / Lease
+├── Operation / State History / Checkpoint / Idempotency / Lock
+├── Pending / Execution Queue Index
 └── Allowed Device Credential
+
+Audit Coordination Table（Phase 2、共通）
+└── User Sequence Counter / Audit Outbox / Delivery Cursor
+
+Audit Event Table（横断設計③、専用）
+└── Append-only Audit Event
 ```
 
 | Boundary | Rule |
@@ -1465,6 +1474,8 @@ Memory Table（Phase 2、新規）
 | Conversation Table | Phase 1 Schema、Indexなし、`CONVERSATION#PRIMARY`を維持 |
 | Memory Table | Phase 2 Personal Memoryと関連Operation Stateを所有 |
 | Cross-table Transaction | Conversation回答とMemory保存の正常Flowでは使用しない |
+| Audit coordination | Conversation業務TransactionはConversation + Audit Coordination、Memory業務TransactionはMemory + Audit Coordinationを使う。ConversationとMemoryの業務データを同一Transactionへ含めない |
+| Audit Event | Mutable Counter / Outbox / CursorとAppend-only Event Itemを別Tableにする |
 | Failure Isolation | Memory取得・自動保存失敗をConversation Transactionへ連鎖させない |
 | Backup | Memory Table自体をUser Backup形式として公開しない |
 
@@ -1480,6 +1491,13 @@ Memory Table（Phase 2、新規）
 | TTL Attribute | `expiresAtEpochSeconds` | `expiresAtEpochSeconds` |
 | Capacity | On-demand | On-demand |
 | Runtime Table Management | 禁止 | 禁止 |
+
+| Audit Table | Environment Variable | Local Table Name | AWS Candidate | Primary Key |
+|---|---|---|---|---|
+| Audit Event | `ALICE_AUDIT_EVENT_DYNAMODB_TABLE_NAME` | `project-alice-audit-event-local` | `project-alice-audit-event` | `pk` / `sk` |
+| Audit Coordination | `ALICE_AUDIT_COORDINATION_DYNAMODB_TABLE_NAME` | `project-alice-audit-coordination-local` | `project-alice-audit-coordination` | `pk` / `sk` |
+
+Audit Coordination TableおよびAudit Event TableもSetup / Infrastructure Boundaryで作成・設定する。Audit Coordination Tableは`pk` / `sk`を用い、Counter / CursorはTTLなし、成功Outboxは7日TTL、未解決OutboxはTTLなしとする。Audit Event Tableは既存の保持契約に従う。
 
 Local / AWSとも二つのTable設定を混同しない。Memory Table未設定時にConversation Table名へFallbackせず、Phase 2 FeatureをFail Closedで起動不可またはUnavailableとする。Table作成・更新・TTL設定はRuntime IdentityではなくSetup / Infrastructure Boundaryが行う。
 
@@ -1521,10 +1539,12 @@ Memory TableではItem Typeごとに固定Prefixを予約し、User Inputを未�
 | `MEMORY_DELETION_PLAN#...` | Deletion Plan / Target / Result |
 | `MEMORY_RESTORE_PLAN#...` | Restore Lease / Plan / Action / Result |
 | `MEMORY_RELATION_REVIEW#...` | Relation Review / Related Target / Result |
-| `MEMORY_OPERATION#...` | Idempotency / Durable Intent / Reconciliation |
+| `MEMORY_OPERATION#...` | Operation / State History / Checkpoint / Lock / Idempotency / Durable Intent / Reconciliation |
+| `MEMORY_OPERATION#PENDING#SHARD#...` | PENDING Operation discovery index |
+| `MEMORY_OPERATION#EXECUTION#SHARD#...` | Execution Queue Index |
 | `DEVICE_CREDENTIAL#...` | Allowed Device Credential |
 
-PrefixはInfrastructure DetailでありAPI IDへ公開しない。具体的なSuffix、Sort Key、AttributeおよびIndex Item数は後続Schemaで確定する。
+PrefixはInfrastructure DetailでありAPI IDへ公開しない。R-01 Operation Lifecycleの具体的なSuffix、Sort Key、AttributeおよびTransactionはSection 49で定義する。
 
 ### 33.6 Index and Scan Policy
 
@@ -1536,6 +1556,7 @@ PrefixはInfrastructure DetailでありAPI IDへ公開しない。具体的なSu
 - 複数Filterは承認済みAnchor Dimensionから候補を取得し、Bounded Hydration / Validationで絞る。
 - DynamoDB `FilterExpression`だけを正確なPaginationの根拠にしない。
 - Applicationの通常処理、API、Answer Retrieval、Relation判定およびRepairで`Scan`を使用しない。
+- Operation、Pending Index、Execution Queue IndexおよびCleanup IndexはPrimary Key上の専用ItemをQueryする。Operation discoveryやWorker dispatchのためにGSIまたはScanを追加しない。
 - Local Maintenance / MigrationでScanが必要な場合は、通常Runtimeから分離した明示Command、Bounded Page、AuditおよびDry Runを必須とする。
 
 DynamoDBのFilterはQuery後に適用され、Filter結果が0件でも`LastEvaluatedKey`を返し得る。そのため、APIの`limit`とCursorを単純な`Query Limit + FilterExpression`へ直接対応させない。具体的なAnchor選択とPage Filling Algorithmは管理Index設計で確定する。
@@ -1545,6 +1566,8 @@ DynamoDBのFilterはQuery後に適用され、Filter結果が0件でも`LastEval
 - 一つのMemory Mutationに必要なAuthoritative Item、Revision、Index差分、Operation Stateは、DynamoDB上限内なら同一`TransactWriteItems`でAtomicに更新する。
 - 100件超のDelete-all / Restore等を一Transactionへ押し込まず、固定Plan、Durable Intent、Chunk ResultおよびReconciliationで処理する。
 - Conversation Message保存とAutomatic Memory保存を同一Transactionへ含めない。
+- ConversationまたはMemoryの重要業務Transactionは、同じTransactionにAudit Coordination TableのSequence CounterとAudit Outboxを含める。Audit Eventは後続配送TransactionでAppend-only Tableへ保存する。
+- Operation状態更新とState History追加、ならびに必要なExecution Request / Queue Indexは、R-01 Section 49のTransaction Ledgerに従って同じTransactionへ含める。
 - Transaction結果不明時は同じOperation ID / Idempotency-KeyでAuthoritative Stateを再取得し、新しいMemory IDやRevision IDを生成し直さない。
 - DynamoDBの上限へ合わせるためにUser-visible Resultを成功へ偽装、Targetを黙って省略またはMemory本文を切断しない。
 
@@ -1575,6 +1598,10 @@ DB2-001〜DB2-010はAcceptedである。次の承認単位はSection 34の`Perso
 - [Query API and FilterExpression behavior](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Query.html)
 - [Scanning tables in DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Scan.html)
 - [DynamoDB constraints](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Constraints.html)
+
+### 33.11 R-01 Operation Persistence
+
+R-01の共通Persistence契約はSection 49を参照する。Section 49はOperation、History、Checkpoint、Pending / Execution Index、Generic Operation Idempotency、Lock検証、Audit CoordinationおよびCleanupのKey / Attribute / Transactionを定義し、本SectionのMemory Table境界、GSIなし、Scan禁止、Conversation / Memory非結合を維持する。
 
 ---
 
@@ -4363,6 +4390,13 @@ Index Repair / Promotion中はExportをFail Closedにする。変化時はPartia
 | TXL-014 | Restore Plan Start | 5 | 32 KiB |
 | TXL-015 | Export Plan Start | 4 | 32 KiB |
 | TXL-016 | Plan / Cleanup Finalize | 5 | 64 KiB |
+| TXL-017 | R-01 Operation Create (including optional Created Audit) | 7 | 128 KiB |
+| TXL-018 | R-01 PENDING → PROCESSING (including optional Audit) | 9 | 192 KiB |
+| TXL-019 | R-01 Operation transition / Execution completion (including optional Audit) | 9 | 192 KiB |
+| TXL-020 | R-01 Checkpoint Unit commit | 25 | 512 KiB |
+| TXL-021 | R-01 Cleanup History / related-item chunk | 25 | 512 KiB |
+| TXL-022 | R-01 Cleanup final Operation / Binding commit (including optional Audit) | 7 | 128 KiB |
+| TXL-023 | Audit Event delivery + Cursor advance | 3 | 128 KiB |
 
 各LedgerはAction Rowとして`logicalKey`、完全なPK / SK Template、`PUT | UPDATE | DELETE`、最大Encoded Item / Expression Size、Condition、必須 / 分岐、同一Item Key Groupを持つ。DynamoDBが同一Itemへの複数Actionを許さないため、同じPK / SKへのConditionは独立`ConditionCheck`にせず、そのItemのPut / Update / Deleteへ統合する。
 
@@ -4388,6 +4422,17 @@ Ledger Fixtureは次のLogical Actionを完全なPK / SKへ展開する。`IDX[6
 | `DEVICE` | Device Metadata / Locator / Directory / ControlのSection 38.5 Key | Put / Update / Delete | 各4 KiB |
 | `CONTROL` | Restore / Crypto / Relation Controlの固定Key | Update | 8 KiB |
 | `LEASE` | Operation固有PK / `LEASE` | Put / Update / Delete | 8 KiB |
+| `OPERATION` | `MEMORY_OPERATION#USER#<encodedUserId>#<operationId>` / `META` | Put / Update / Delete | 16 KiB |
+| `HISTORY` | Operation PK / `HISTORY#<UTC timestamp>#<eventId>` | Put / Delete | 8 KiB |
+| `CHECKPOINT` | Operation PK / `CHECKPOINT#MANIFEST`または`CHECKPOINT#UNIT#<ordinal>#<unitId>` | Put / Update / Delete | 8 KiB |
+| `PENDING` | `MEMORY_OPERATION#PENDING#SHARD#<00..07>` / `<createdAt>#USER#<encodedUserId>#OP#<operationId>` | Put / Delete | 2 KiB |
+| `EXECUTION_REQUEST` | Operation PK / `EXECUTION#<sourceVersion>#<eventId>` | Put / Delete | 8 KiB |
+| `EXECUTION_QUEUE` | `MEMORY_OPERATION#EXECUTION#SHARD#<00..07>` / `READY#<dueTime>#<eventId>` | Put / Update / Delete | 4 KiB |
+| `WORKER_STATE` | Operation PK / `WORKER#<eventId>` | Put / Update / Delete | 4 KiB |
+| `OPERATION_BINDING` | `MEMORY_OPERATION#IDEMPOTENCY#USER#<encodedUserId>#<keyHash>` / `KEY` | Put / Update | 8 KiB |
+| `AUDIT_SEQUENCE` | Audit Coordination: `USER#<encodedUserId>#AUDIT#SEQUENCE` / `COUNTER` | Update | 2 KiB |
+| `AUDIT_OUTBOX` | Audit Coordination: `OUTBOX#AUDIT#SHARD#<00..07>` / `USER#<encodedUserId>#SEQ#<20-digit>#<eventId>` | Put / Update / Delete | 64 KiB |
+| `AUDIT_CURSOR` | Audit Coordination: `USER#<encodedUserId>#AUDIT#DELIVERY` / `CURSOR` | Update | 2 KiB |
 
 Operation Fixtureは次の最大分岐を展開し、予約枠も具体的なAction Rowとして保持する。
 
@@ -4402,6 +4447,13 @@ Operation Fixtureは次の最大分岐を展開し、予約枠も具体的なAct
 | TXL-014 | Mutation Fence、Restore Control、Crypto Control、Inspection Lease、Create Bindingの5 Row |
 | TXL-015 | Mutation Fence、Crypto Control、Export Operation、Snapshot Metadataの4 Row |
 | TXL-016 | Owner Result、Plan / Operation Terminal、Cleanup Result、Control Release、Binding Terminalの最大5 Row |
+| TXL-017 | Lock ConditionCheck、Operation Put、initial History Put、Idempotency Binding Put、Pending Index Put、必要時のAudit Sequence Update + Audit Outbox Put（最大7 Row） |
+| TXL-018 | Lock ConditionCheck、Operation Update、History Put、Pending Index Delete、Execution Request Put、Queue Index Put、Worker State Put、必要時のAudit Sequence Update + Outbox Put（最大9 Row） |
+| TXL-019 | Lock ConditionCheck、Operation Update、History Put、必要時のExecution Request / Queue Index / Worker StateとAudit Sequence / Outbox。実際の分岐は9 Row以内でLedger化 |
+| TXL-020 | Lock ConditionCheck、Operation状態ConditionCheck、Unit Checkpoint Update、Manifest UpdateおよびOperation種別固有の副作用Action。合計25 Action / 512 KiB以内 |
+| TXL-021 | Lock ConditionCheck、Operation終端 / Version ConditionCheck、Cleanup Job Cursor Update、History / Checkpoint / Execution関連Item Deleteを最大22件。合計25 Action / 512 KiB以内 |
+| TXL-022 | Lock ConditionCheck、Operation Delete、Idempotency Binding Cleanup Update、Cleanup Job Done Update、Due Index Delete、必要時のAudit Sequence / Outbox（最大7 Row） |
+| TXL-023 | Audit Event Put、Audit Outbox Complete Update、User Delivery Cursor Updateの3 Row。Cursorは`lastDeliveredSequence = event.sequence - 1`を条件とする |
 
 同じCodeが複数回現れる場合も展開後PK / SKは一意でなければならない。最大Compositionより少ない分岐はLedgerでOptionalと宣言されたRowだけを除外でき、Core Atomicityに必要なRowを実装側判断で削除しない。
 
@@ -4539,6 +4591,219 @@ Focused Re-reviewで、Allowed Device Physical Schemaの二重定義、解消済
 ---
 
 ---
+
+## 49. R-01 Operation Lifecycle Persistence Contract
+
+### 49.1 Scope and Authority
+
+| Item | Value |
+|---|---|
+| Status | Accepted — final common persistence integration |
+| Scope | R-01 Operation, State History, Checkpoint, Operation Idempotency, Pending / Execution Index, Audit coordination, Cleanup |
+| Depends On | Sections 33, 37, 38, 45; Phase 2 R-01 / R-02 / R-03 / R-05 / R-06 / R-09 / R-12 |
+
+本SectionはR-01共通Persistenceの物理契約を定義する。Operation Status、Failure Type、遷移、RetryおよびCancellationの意味はPhase 2決定資料に従い、変更しない。Operation状態の最終判定はBackendが行う。WorkerはOperation状態を直接確定せず、BackendがOwner、Fence、Version、遷移を検証して確定する。
+
+### 49.2 Table Boundary and Key Map
+
+Memory TableはOperation / History / Checkpoint / Lock / Generic Operation Idempotency / Pending Index / Execution Request / Execution Queue Index / Worker Stateを保持する。Operation、History、Checkpoint、Execution Request、Worker Stateは同じOperation Partitionへ置く。Pending / Queue IndexはPrimary Key Query用の別ItemでありGSIを追加しない。
+
+```text
+Operation PK = MEMORY_OPERATION#USER#<encodedUserId>#<operationId>
+SK = META
+SK = HISTORY#<UTC timestamp>#<eventId>
+SK = CHECKPOINT#MANIFEST
+SK = CHECKPOINT#UNIT#<ordinal>#<unitId>
+SK = EXECUTION#<sourceVersion>#<eventId>
+SK = WORKER#<eventId>
+
+Pending Index PK = MEMORY_OPERATION#PENDING#SHARD#<00..07>
+SK = <createdAt>#USER#<encodedUserId>#OP#<operationId>
+
+Execution Queue Index PK = MEMORY_OPERATION#EXECUTION#SHARD#<00..07>
+SK = READY#<dueTimeEpochMillis>#<eventId>
+
+Generic Operation Idempotency PK = MEMORY_OPERATION#IDEMPOTENCY#USER#<encodedUserId>#<keyHash>
+SK = KEY
+
+Distributed Lock PK = MEMORY_OPERATION#LOCK#<encodedUserId>
+SK = STATE
+Attributes = ownerId, fencingToken, leaseExpiresAtEpochMillis,
+             recoveryPendingOperationId
+```
+
+`encodedUserId`は検証済みUser IDのUTF-8 Base64URL表現とし、`operationId`、`eventId`、`unitId`はCanonical UUIDまたは規定Digest Encodingを用いる。日時AttributeはUTC ISO-8601固定精度文字列、Epoch時刻とCounter / VersionはNumberとする。Queue / HistoryのSort Keyへ使う日時は同じUTC固定精度である。
+
+Audit Coordination TableはConversation / Memory双方から共有する可変のSequence、Outbox、Cursorだけを保持する。Audit Event Tableは既存のAppend-only契約を維持し、Audit Coordination Tableと混在させない。
+
+Conversation Table / Memory Table / Audit Coordination Table間のTransactWriteItemsは同一AWS Account / Region内で実施する。Conversation業務ItemとMemory業務Itemを同一Transactionへ含めない既存の非結合境界は維持する。
+
+Audit Coordination Tableは`pk` / `sk`、On-Demand Capacity、GSI / LSIなしとし、`expiresAtEpochSeconds`をTTL Attributeとして設定する。Counter / Cursorおよび未解決OutboxにはTTL値を付けない。Audit Event Tableは既存Audit Retention / Key契約を使用する。
+
+```text
+Sequence Counter PK = USER#<encodedUserId>#AUDIT#SEQUENCE
+SK = COUNTER
+
+Audit Outbox PK = OUTBOX#AUDIT#SHARD#<00..07>
+SK = USER#<encodedUserId>#SEQ#<20-digit sequence>#<eventId>
+
+Audit Outbox Shard Lock PK = OUTBOX#AUDIT#LOCK#SHARD#<00..07>
+SK = STATE
+Attributes = ownerId, fencingToken, leaseExpiresAtEpochMillis, heartbeatAtEpochMillis
+
+Delivery Cursor PK = USER#<encodedUserId>#AUDIT#DELIVERY
+SK = CURSOR
+```
+
+Audit Eventの保存先Keyは既存契約を維持する。
+
+```text
+PK = USER#<userId>#AUDIT#<yyyyMM>
+SK = <timestamp>#<auditId>
+```
+
+### 49.3 Operation and State History Attributes
+
+Operation METAは以下の全論理Attributeを持つ。初期値は`version=1`、`automaticRetryCount=0`、`manualRetryCount=0`、`cancellationRequested=false`。Failure / Cancellationが発生するまで該当時刻・分類・理由Attributeは未設定とする。`expiresAt`は終端遷移時に`terminalAt + 90 days`として設定する論理期限であり、DynamoDB TTL Attributeではない。
+
+```text
+operationId, userId, operationType, correlationId, status, failureType,
+version, createdAt, updatedAt, startedAt, terminalAt,
+automaticRetryCount, manualRetryCount, lastRetryAt,
+failureCode, failureOccurredAt,
+cancellationRequested, cancellationRequestedAt, cancellationRequestedBy,
+expiresAt
+```
+
+`status`は`PENDING | PROCESSING | UNKNOWN | PARTIAL_SUCCESS | FAILED | SUCCESS | CANCELLED`、FAILEDの`failureType`は`TEMPORARY | PERMANENT`。終端状態は`SUCCESS`、`FAILED(PERMANENT)`、`CANCELLED`。遷移は次のとおりとする。
+
+| Current | Allowed next state |
+|---|---|
+| PENDING | PROCESSING / CANCELLED |
+| PROCESSING | SUCCESS / FAILED / PARTIAL_SUCCESS / UNKNOWN / CANCELLED |
+| PARTIAL_SUCCESS | PROCESSING |
+| UNKNOWN | SUCCESS / PARTIAL_SUCCESS / PROCESSING / FAILED / CANCELLED（Cancellation RequestがありRecoveryが安全停止を確認した場合のみ） |
+| FAILED(TEMPORARY) | PROCESSING |
+| FAILED(PERMANENT) | None |
+| SUCCESS | None |
+| CANCELLED | None |
+
+`PROCESSING → CANCELLED`は安全停止を確認した場合だけ許可する。`UNKNOWN → CANCELLED`はCancellation Requestが存在し、Recoveryが安全停止完了を確認した場合だけ許可する。`PENDING → CANCELLED`ではPending IndexをOperation / History更新と同一Transactionで削除する。
+
+State HistoryはAppend-onlyとし、少なくとも次を保存する。
+
+```text
+eventId, operationId, fromStatus, toStatus, failureType,
+actorType, actorId, reasonCode, operationVersion,
+automaticRetryCount, manualRetryCount, timestamp, correlationId, recoveryId
+```
+
+State変更、History Put、Lock所有権条件は同一Transactionとする。State HistoryはAudit Eventと別Item・別責務とする。HistoryとOperationは終端から90日を論理保持し、通常TTLで先行削除しない。
+
+### 49.4 Generic Operation Idempotency
+
+Generic Operation BindingはUser単位で、Memory Mutation Idempotency / Conversation Idempotencyとは別Key Namespaceと契約を使う。Key Hashの入力には`operationType`を含めず、Request Digestには`operationType`と意味のある全Request項目を含める。Raw Keyを保存しない。
+
+- Binding不在時は条件付きPutを行う。
+- 同一Key / 同一DigestはBindingが指す既存Operationへ収束する。
+- 同一Key / 異なるDigestまたはOperation TypeはConflictとする。
+- BindingがOperationを指し、Cleanup未完了ならKeyを再利用できない。
+- 終端後の論理有効期限は少なくとも90日とし、Operation終端保持を短縮しない。
+- Cleanup完了時にOperation削除と同一TransactionでBindingを`cleanupComplete=true`へ更新し、TTL `expiresAtEpochSeconds`をCleanup完了時刻に設定する。
+- TTL物理削除を待たず、再利用時は`cleanupComplete=true`とTTL期限到達をConditionにしたUpdateで同じBinding Itemを置換し、新Operation ID / Request Digestを設定する。Update時に古いTTL・Cleanup AttributeをREMOVEする。
+- TTLでBindingが先に削除済みなら、同じTransaction内の条件付きPutで作成する。競合時はStrong Readして同じDigestなら勝者Operationを返し、異なるDigestならConflictとする。
+- Binding置換Transactionで旧Operation IDを新Operation IDに置き換えるため、再利用後に旧Operation参照を残さない。
+
+### 49.5 Distributed Lock and Atomic Ownership Validation
+
+Lock ItemをOwner ID / Fencing Token / Leaseの正本とする。Operationにこれらを正規Attributeとして重複保存しない。作成、状態更新、Checkpoint更新およびCleanupでは、Strong Readだけの事前確認に依存せず、同一TransactionにLock Itemの`ConditionCheck`を含める。
+
+Conditionは`ownerId = :ownerId AND fencingToken = :fence AND leaseExpiresAtEpochMillis > :nowPlusSafety AND attribute_not_exists(recoveryPendingOperationId)`を満たすこと。`:nowPlusSafety`は現在時刻にR-03のLease更新間隔20秒を加えた値とする。TransactionにLock Itemへの別Actionが必要な場合はConditionをそのUpdateへ統合し、同一Itemに二つのTransaction Actionを指定しない。Recoveryの優先要求がある間、通常処理のLockを受理しない。
+
+#### 49.5.1 Recovery Priority Claim
+
+Recoveryが対象Operationを再開可能と判断したとき、Recovery schedulerは当該User Lock Itemを条件付き更新し、`recoveryPendingOperationId`を設定する。設定条件は現行Owner / Fenceを読み戻した値で条件付け、Recovery要求自体は現行OwnerのLeaseを無効化しない。Recoveryは通常処理の待機上限30秒を使って優先取得を試み、現OwnerがLeaseを保持している間は奪取しない。Recovery取得成功時に同一Lock ItemのOwner / Fence / Leaseを更新し、同じUpdateでPending MarkerをREMOVEする。Recoveryが対象Operationを再確認して処理対象外と確定した場合も、Markerに記録されたOperation IDを条件にREMOVEする。Recovery workerの再発見処理がWorker停止後に残ったMarkerを再開する。Pending PollerはMarkerがある間開始を保留し、5分後のQueryで再試行する。
+
+### 49.6 Operation Creation and Start Transactions
+
+**Operation Create**はUser Lock取得後にIdempotencyをStrong Readで再確認し、LockのOwner / Fence / Lease / Recovery priorityをTransaction内で条件検証する。Operation META (`PENDING`)、初期History、Idempotency Binding、Pending Index、必要なOperation Created Audit Outboxを同一TransactionでPutする。このTransactionではExecution Request / Execution Queue Indexを作らない。
+
+```text
+Create: Lock ConditionCheck + Operation Put + History Put + Binding Put
+        + Pending Index Put + (required) Audit Sequence Update + Audit Outbox Put
+Maximum: 7 Actions; TXL-017
+```
+
+作成後、要求処理は別Transactionで開始を試みる。開始直前にBackend停止してもOperationは`PENDING`のまま残り、Pending Pollerが同じ開始手順を再実行する。Pending Indexを5分ごとに8 Shard Queryする。Scanは禁止する。PollerはOperation Status / Versionを再確認し、User Lockを通常優先度で取得する。Recovery優先要求によりLockを取得できなければ次回へ保留する。Idempotency再送は同じOperationを返し、開始対象を新規作成しない。
+
+**PENDING → PROCESSING Start**ではOperation Status / VersionとLock条件を検証し、Operation Update、History Put、Pending Index Delete、Execution Request Put、Execution Queue Index Put、Worker State `REQUESTED` Put、必要なAudit Sequence / Outboxを同一Transactionで確定する。
+
+```text
+Start: Lock ConditionCheck + Operation Update + History Put + Pending Index Delete
+       + Execution Request Put + Execution Queue Index Put + Worker State Put
+       + (required) Audit Sequence Update + Audit Outbox Put
+Maximum: 9 Actions; TXL-018
+```
+
+TransactWriteItemsのAction実行順序に依存しない。`PENDING → CANCELLED`はPending Indexを同じ状態更新Transactionから除去する。
+
+### 49.7 Execution Request, Queue Claim, and Worker State
+
+Execution RequestはOperation Partition内の不変Request記録とし、Execution Queue IndexをDispatch Query / Claim用とする。Queue Index Attributeは`eventId`, `operationPk`, `requestSk`, `dueTimeEpochMillis`, `deliveryStatus`, `deliveryRetryCount`, `claimOwnerId`, `claimEpoch`, `leaseExpiresAtEpochMillis`, `nextRetryAtEpochMillis`を含む。Statusは`REQUESTED | PROCESSING | COMPLETED | RETRY_WAIT | FAILED`。
+
+Worker Stateは別Itemで`REQUESTED | RUNNING | COMPLETED`を表し、Owner / Claim Epoch参照 / Lease / 最終Checkpointを持つ。`REQUESTED`と`RUNNING`を同じStatusとして扱わない。Queue Claimは`deliveryStatus`、Lease失効条件、`claimEpoch`を条件付き更新し、TakeoverでEpochを進める。Operation / Checkpointへの確定書込みは、Queue EpochだけではなくLock Itemの最新Owner / Fencing Token / LeaseをTransaction内で検証する。
+
+Streamsを通常経路、5分間隔のShard Queryを補完・再発見経路とする。配送RetryはOutbox固有Counterを使い最大5 Retry。上限後はQueue Indexを`FAILED`で保持し、Operationの結果を推測して変更せずRecovery / 管理者対応へ渡す。同じRequestのWorker停止後はLease満了後に同じEvent IDを再Claimし、Checkpointを照合する。Operation自体のRetryは新しい状態遷移とRequestを作り、Execution delivery Retryとは別計数する。
+
+### 49.8 Checkpoint Version and Resume
+
+Checkpoint Manifestは`workSetVersion`, `workSetDigest`, `totalUnitCount`, `completedUnitCount`, `sealed`, `checkpointVersion`, `updatedAt`を持つ。Work Unitの集合を確定してDigestを封印してから処理する。Unit IDはOperation内で安定かつContent-freeとする。
+
+Unit Checkpointは`unitId`, `ordinal`, `unitState`, `checkpointVersion`, `attemptCount`, `lastUpdatedAt`, `observedFencingToken`を保持する。`unitState`は`IN_PROGRESS | COMPLETED`とし、未開始UnitはItem不在で表す。`observedFencingToken`は診断用参照で、所有権の正本ではない。
+
+- Operation Versionは状態遷移時だけ進める。
+- Checkpoint Versionは更新対象Manifest / Unit Itemごとに条件付き増加する。
+- Fencing TokenはLock Itemから検証し、古いWorkerのCheckpoint書込みを拒否する。
+- Checkpoint TransactionはOperationが有効な`PROCESSING`であることをConditionCheckし、Lock Itemも同一TransactionでConditionCheckする。Operation Versionが変わった場合に全Checkpointを書き換えない。
+- 完了Unitは`PARTIAL_SUCCESS → PROCESSING`後も保持して再実行しない。
+- `IN_PROGRESS` Unitは外部副作用のIdempotency Key / 結果を照合し、未実施と確認した場合だけ再実行する。不明結果はRecoveryへ渡す。
+- 副作用、Unit COMPLETED、Manifest completed count更新は可能な限り同一Transactionで確定する。外部副作用は`operationId + unitId`によるIdempotencyまたは照合を必須とする。
+- 完了判定はManifestがsealedであること、Digest / Unit数一致、completed count = total count、全Unitが`COMPLETED`であること。
+
+Checkpoint詳細はOperation METAへ埋め込まない。
+
+### 49.9 Audit Coordination and Strict Sequence
+
+Audit Coordination Tableは`pk` / `sk`を使う。Sequence Counterは`lastSequence`, `version`、Delivery Cursorは`lastDeliveredSequence`, `version`を保持する。Audit Outboxは`eventId`, `userId`, `sequence`, `eventType`, `timestamp`, `schemaVersion`, Content-free payload, `status`, `attemptCount`, `nextRetryAtEpochMillis`, `claimOwnerId`, `claimEpoch`, `leaseExpiresAtEpochMillis`を持つ。Counter / CursorにTTLは付けない。成功Outboxは7日保持し、未解決FAILEDはTTLなしとする。
+
+すべての生成元は同じUser Sequence発行処理を呼ぶ。業務Transactionは、業務Table上の必要ActionにAudit Coordination TableのCounter Conditional UpdateとOutbox Conditional Putを加える。Conversation業務TransactionはConversation Table + Audit Coordination Table、Memory Operation TransactionはMemory Table + Audit Coordination Tableを使い、ConversationとMemoryの業務Itemを同一Transactionへ含めない。Audit EventはAudit Event Tableへ配送するときだけ作成する。
+
+Counter競合ではStrong Readして最新Version / SequenceでTransactionを組み立て直す。同じEvent IDで作成結果が不明な場合はOutboxのSequence KeyをStrong Readして照合する。Delivery Workerは`event.sequence = lastDeliveredSequence + 1`の場合のみAudit Eventを保存し、Event Put、Outbox `COMPLETED`、Cursor更新を一Transactionで確定する。Event Put条件はEvent ID未使用、Cursor条件は直前Sequence一致とする。後続イベントが別ShardにあってもCursorが進むまで配信しない。
+
+FAILED Eventで後続Sequenceを止める。管理者解決は原因を修正して同じEvent ID / Sequence / Payloadを再配信し、Cursorを連続進行させる。Sequenceを飛ばす、推測Eventを作る、FAILEDを削除する操作は禁止する。監査記録訂正は新Sequenceの別Eventで行う。
+
+### 49.10 Retention and Cleanup
+
+Terminal Operationの論理`expiresAt`は終端から90日後。Operation / History / Checkpoint / 関連Execution記録には直接TTLを設定しない。Cleanup WorkerはDue Indexを月PartitionでQueryし、期限到来候補をStrong Readして再確認する。全Table Scanは使わない。専用Cleanup TableのJob / Due Indexは次のKeyを使う。
+
+```text
+Cleanup Job PK = CLEANUP#OPERATION#<operationId>
+SK = JOB
+SK = CHECKPOINT
+
+Cleanup Due Index PK = CLEANUP#DUE#<yyyyMM>
+SK = <20-digit expiresAtEpochSeconds>#USER#<encodedUserId>#OP#<operationId>
+```
+
+終端状態、Version、期限、Hold、未解決Worker / Outbox、依存関係をStrong Readして再検証する。User LockとCleanup JobのOwner / Epoch / Lease / Cursorを使い、最大500 Item / runで処理する。History / Checkpoint / 完了済みExecution Itemは最大22 Deleteずつ分割し、Operation ConditionCheck、Lock ConditionCheck、Cleanup Job Cursor Updateを合わせ最大25 Action / 512 KiB以内にする。Transaction結果不明時は削除ItemとCheckpoint CursorをStrong Readして照合してから再開する。
+
+全関連Itemを削除しHistory Queryが空であることを確認後、最終TransactionでOperation META Delete、Idempotency Binding Cleanup Update、Cleanup Job完了、Due Index Deleteを確定する。BindingのTTLはこのTransactionで初めて設定する。Binding置換は前項の条件付きUpdateを使い、DynamoDB TTL削除完了を待たない。Cleanup Jobの完了Recordは90日保持し、TTLは完了後に設定する。未解決Item、FAILED Outbox、Holdまたは不整合があればCleanupを完了扱いにしない。
+
+### 49.11 Transaction Ledger and Limits
+
+R-01はSection 45のTXL-017〜TXL-023を適用する。Memory Mutationと同じAlice Hard Limitである25 Action / 512 KiBを超えない。AWS TransactWriteItems上限は100 Action / 4 MiB、各Item最大400 KiBであり、Alice固有上限を緩和する理由にしない。全分岐のAction数・Encoded Bytes・PK / SK一意性・必須ActionをSDK呼出し前に検証する。同じItemへのConditionCheckとUpdate等を重複させず、該当Put / Update / DeleteへConditionを統合する。
+
+Operation Typeごとの副作用Actionは当該Operation Ledgerで明示する。Checkpoint共通行を満たすだけで副作用を成功扱いしない。
 
 ## Phase 4 Formal Persistence Integration — 2026-09-04
 

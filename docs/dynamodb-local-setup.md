@@ -127,6 +127,9 @@ export AWS_ACCESS_KEY_ID=local
 export AWS_SECRET_ACCESS_KEY=local
 export ALICE_PROCESSING_LEASE_SECONDS=300
 export ALICE_FAILED_RETENTION_SECONDS=86400
+export ALICE_MEMORY_DYNAMODB_TABLE_NAME=project-alice-memory-local
+export ALICE_AUDIT_EVENT_DYNAMODB_TABLE_NAME=project-alice-audit-event-local
+export ALICE_AUDIT_COORDINATION_DYNAMODB_TABLE_NAME=project-alice-audit-coordination-local
 ```
 
 `ALICE_CURSOR_SIGNING_KEY`には最低32 ByteのRandom ValueをBase64化した値を設定する。
@@ -481,3 +484,17 @@ Backend Repository が Database Design の Transaction 契約に従って行う�
 
 DynamoDB Local の全データ削除や Table 再作成は、
 この手順には含めない。
+
+## 7-A. Create Audit Tables
+
+Audit EventとAudit Coordinationは別テーブルとして初期化する。
+
+```bash
+./backend/scripts/initialize-audit-tables.sh \
+  --endpoint-url http://localhost:8000 \
+  --event-table project-alice-audit-event-local \
+  --coordination-table project-alice-audit-coordination-local
+```
+
+スクリプトは既存テーブルを再作成せず、Audit Coordinationテーブルに
+`expiresAtEpochSeconds`をTTL属性として設定する。Audit Eventテーブルには独立した保持契約を維持する。
