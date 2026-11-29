@@ -16,4 +16,6 @@ public interface AuditRepository {
 
     record OpaquePageCursor(String value) {}
     record OutboxPage(List<AuditOutbox> items, OpaquePageCursor nextCursor) {}
+
+    OutboxPage pageOutboxShard(int shard, int limit, OpaquePageCursor cursor);
 }

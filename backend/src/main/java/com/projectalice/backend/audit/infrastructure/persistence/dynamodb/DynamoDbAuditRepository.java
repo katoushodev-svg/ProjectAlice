@@ -1,6 +1,8 @@
 package com.projectalice.backend.audit.infrastructure.persistence.dynamodb;
 
 import com.projectalice.backend.audit.application.port.AuditRepository;
+import com.projectalice.backend.audit.application.port.AuditRepository.OpaquePageCursor;
+import com.projectalice.backend.audit.application.port.AuditRepository.OutboxPage;
 import com.projectalice.backend.audit.domain.AuditDeliveryCursor;
 import com.projectalice.backend.audit.domain.AuditEvent;
 import com.projectalice.backend.audit.domain.AuditOutbox;
@@ -88,6 +90,37 @@ public final class DynamoDbAuditRepository implements AuditRepository {
         }
     }
 
+    @Override
+    public OutboxPage pageOutboxShard(int shard, int limit, OpaquePageCursor cursor) {
+        if (shard < 0 || shard > 7) throw new IllegalArgumentException("invalid shard");
+        if (limit < 1 || limit > 100) throw new IllegalArgumentException("invalid page size");
+        Map<String, AttributeValue> exclusiveStartKey = DynamoDbOpaquePageCursorCodec.decode(cursor);
+        if (exclusiveStartKey != null && exclusiveStartKey.containsKey("pk")) {
+            AttributeValue cursorPk = exclusiveStartKey.get("pk");
+            String expectedPk = "OUTBOX#AUDIT#SHARD#" + "%02d".formatted(shard);
+            if (cursorPk == null || cursorPk.s() == null || !expectedPk.equals(cursorPk.s())) {
+                throw new IllegalArgumentException("Opaque cursor belongs to a different shard");
+            }
+        }
+        var request = software.amazon.awssdk.services.dynamodb.model.QueryRequest.builder()
+                .tableName(tableNames.coordinationTableName())
+                .keyConditionExpression("#pk = :pk")
+                .expressionAttributeNames(Map.of("#pk", "pk"))
+                .expressionAttributeValues(Map.of(":pk", AttributeValue.builder()
+                        .s("OUTBOX#AUDIT#SHARD#" + "%02d".formatted(shard)).build()))
+                .exclusiveStartKey(exclusiveStartKey == null || exclusiveStartKey.isEmpty()
+                        ? null : exclusiveStartKey)
+                .limit(limit)
+                .consistentRead(true)
+                .build();
+        var response = client.query(request);
+        java.util.List<AuditOutbox> items = response.items().stream()
+                .map(DynamoDbAuditMapper::toOutbox)
+                .toList();
+        OpaquePageCursor nextCursor = DynamoDbOpaquePageCursorCodec.encode(response.lastEvaluatedKey());
+        return new OutboxPage(items, nextCursor);
+    }
+
     public TransactWriteItem sequenceUpdateAction(String userId, AuditSequence current) {
         Update update = Update.builder()
                 .tableName(tableNames.coordinationTableName())
@@ -146,5 +179,4 @@ public final class DynamoDbAuditRepository implements AuditRepository {
                 .build();
         return TransactWriteItem.builder().put(put).build();
     }
-
 }

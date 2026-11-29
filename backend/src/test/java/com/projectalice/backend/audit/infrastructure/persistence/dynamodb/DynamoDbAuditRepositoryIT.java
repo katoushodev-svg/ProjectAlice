@@ -8,12 +8,14 @@ import com.projectalice.backend.audit.domain.AuditOutbox;
 import com.projectalice.backend.audit.domain.AuditOutboxStatus;
 import com.projectalice.backend.audit.domain.AuditSequence;
 import com.projectalice.backend.audit.infrastructure.AuditTableNames;
+import com.projectalice.backend.audit.application.port.AuditRepository;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -53,6 +55,16 @@ class DynamoDbAuditRepositoryIT {
         createTable(eventTable);
         repository = new DynamoDbAuditRepository(client,
                 new AuditTableNames(eventTable, coordinationTable));
+    }
+
+    @BeforeEach
+    void clearTables() {
+        for (String table : java.util.List.of(coordinationTable, eventTable)) {
+            var page = client.scan(r -> r.tableName(table));
+            for (java.util.Map<String, software.amazon.awssdk.services.dynamodb.model.AttributeValue> item : page.items()) {
+                client.deleteItem(r -> r.tableName(table).key(java.util.Map.of("pk", item.get("pk"), "sk", item.get("sk"))));
+            }
+        }
     }
 
     private static void createTable(String table) {
@@ -106,6 +118,46 @@ class DynamoDbAuditRepositoryIT {
         assertTrue(repository.saveEventIfAbsent(event));
         assertFalse(repository.saveEventIfAbsent(event));
         assertTrue(repository.findEvent(userId, at, event.eventId()).isPresent());
+    }
+
+
+    @Test
+    void pagesOverOneHundredItemsWithoutDuplicatesOrGaps() {
+        String userId = "audit-paging-" + UUID.randomUUID();
+        Instant at = Instant.parse("2026-11-29T00:00:00Z");
+
+        java.util.Set<String> registered = new java.util.LinkedHashSet<>();
+        for (int i = 1; i <= 205; i++) {
+            String eventId;
+            do {
+                eventId = "event-" + i + "-" + UUID.randomUUID();
+            } while (DynamoDbAuditKeys.outboxShard(eventId) != 0);
+
+            AuditOutbox outbox = new AuditOutbox(eventId, userId, i,
+                    "OPERATION_CREATED", "INFO", at, 1,
+                    "{\"operationId\":\"operation-" + i + "\"}",
+                    AuditOutboxStatus.PENDING, 0, null, null, 0, null, null, at);
+            registered.add(eventId);
+            client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder()
+                    .tableName(coordinationTable)
+                    .item(DynamoDbAuditMapper.outboxItem(outbox)).build());
+        }
+
+        java.util.List<Integer> pageSizes = new java.util.ArrayList<>();
+        java.util.Set<String> seen = new java.util.LinkedHashSet<>();
+        AuditRepository.OpaquePageCursor cursor = null;
+        do {
+            AuditRepository.OutboxPage page = repository.pageOutboxShard(0, 100, cursor);
+            pageSizes.add(page.items().size());
+            for (AuditOutbox outbox : page.items()) {
+                assertTrue(seen.add(outbox.eventId()), "duplicate event: " + outbox.eventId());
+            }
+            cursor = page.nextCursor();
+        } while (cursor != null);
+
+        assertEquals(java.util.List.of(100, 100, 5), pageSizes);
+        assertEquals(205, seen.size());
+        assertEquals(registered, seen);
     }
 
     @Test
