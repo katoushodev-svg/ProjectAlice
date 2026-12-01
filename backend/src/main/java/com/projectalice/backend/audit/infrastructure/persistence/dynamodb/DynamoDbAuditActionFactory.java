@@ -1,6 +1,9 @@
 package com.projectalice.backend.audit.infrastructure.persistence.dynamodb;
 
+import com.projectalice.backend.audit.application.AuditEventHashV1;
+import com.projectalice.backend.audit.application.port.AuditRepository.ClaimPurpose;
 import com.projectalice.backend.audit.domain.AuditEventType;
+import com.projectalice.backend.audit.domain.AuditEvent;
 import com.projectalice.backend.audit.domain.AuditOutbox;
 import com.projectalice.backend.audit.domain.AuditOutboxStatus;
 import com.projectalice.backend.audit.domain.AuditSequence;
@@ -37,16 +40,14 @@ public final class DynamoDbAuditActionFactory {
         AuditSequence current = strongCurrentSequence(userId);
         long sequence = current == null ? 1L : current.nextSequence();
 
+        String eventId = UUID.randomUUID().toString();
+        String payload = AuditEventHashV1.payloadV1(operationId, correlationId);
+        AuditEvent unhashed = new AuditEvent(eventId, userId, sequence, eventType.name(), "INFO",
+                null, null, null, null, operationId, null, correlationId, occurredAt, 1,
+                payload, null, null);
+        AuditEvent event = AuditEventHashV1.withHash(unhashed);
         AuditOutbox outbox = new AuditOutbox(
-                UUID.randomUUID().toString(),
-                userId,
-                sequence,
-                eventType.name(),
-                "INFO",
-                occurredAt,
-                1,
-                "{\"operationId\":\"" + operationId
-                        + "\",\"correlationId\":\"" + correlationId + "\"}",
+                eventId, userId, sequence, eventType.name(), event.severity(), occurredAt, 1, payload,
                 AuditOutboxStatus.PENDING,
                 0,
                 null,
@@ -54,7 +55,9 @@ public final class DynamoDbAuditActionFactory {
                 0,
                 null,
                 null,
-                occurredAt);
+                occurredAt,
+                new AuditOutbox.AuditEventSnapshot(AuditOutbox.AuditEventSnapshot.VERSION_1, event),
+                ClaimPurpose.DELIVERY.name());
 
         TransactWriteItem sequenceAction;
         if (current == null) {

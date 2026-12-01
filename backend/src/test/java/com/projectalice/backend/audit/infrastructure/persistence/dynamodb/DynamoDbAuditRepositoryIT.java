@@ -2,6 +2,7 @@ package com.projectalice.backend.audit.infrastructure.persistence.dynamodb;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.projectalice.backend.audit.application.AuditEventHashV1;
 import com.projectalice.backend.audit.domain.AuditDeliveryCursor;
 import com.projectalice.backend.audit.domain.AuditEvent;
 import com.projectalice.backend.audit.domain.AuditOutbox;
@@ -110,11 +111,10 @@ class DynamoDbAuditRepositoryIT {
                         createRequest.transactItems().get(1).put().item().get("eventId").s())
                         .orElseThrow().eventId()).isPresent());
 
-        AuditEvent event = new AuditEvent(
+        AuditEvent event = AuditEventHashV1.withHash(new AuditEvent(
                 UUID.randomUUID().toString(), userId, 1, "OPERATION_CREATED", "INFO",
                 "SYSTEM", userId, "OPERATION", "operation-1", "operation-1", null,
-                "corr-1", at, 1, "{\"operationId\":\"operation-1\"}",
-                DynamoDbAuditMapper.sha256("operation-1"), "SHA256_V1");
+                "corr-1", at, 1, AuditEventHashV1.payloadV1("operation-1", "corr-1"), null, null));
         assertTrue(repository.saveEventIfAbsent(event));
         assertFalse(repository.saveEventIfAbsent(event));
         assertTrue(repository.findEvent(userId, at, event.eventId()).isPresent());

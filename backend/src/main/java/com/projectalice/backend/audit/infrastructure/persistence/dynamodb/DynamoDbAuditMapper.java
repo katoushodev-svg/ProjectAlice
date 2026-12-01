@@ -1,19 +1,25 @@
 package com.projectalice.backend.audit.infrastructure.persistence.dynamodb;
 
+import com.projectalice.backend.audit.application.port.AuditRepository.ClaimPurpose;
 import com.projectalice.backend.audit.domain.AuditDeliveryCursor;
 import com.projectalice.backend.audit.domain.AuditEvent;
 import com.projectalice.backend.audit.domain.AuditEventType;
 import com.projectalice.backend.audit.domain.AuditOutbox;
+import com.projectalice.backend.audit.domain.AuditOutbox.AuditEventSnapshot;
 import com.projectalice.backend.audit.domain.AuditOutboxStatus;
 import com.projectalice.backend.audit.domain.AuditSequence;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 
 public final class DynamoDbAuditMapper {
+    private static final Set<String> SNAPSHOT_FIELDS = Set.of(
+            "version", "eventId", "userId", "sequence", "eventType", "severity",
+            "actorType", "actorId", "targetType", "targetId", "operationId", "recoveryId",
+            "correlationId", "timestamp", "schemaVersion", "payload", "eventHash", "hashVersion");
+
     private DynamoDbAuditMapper() {}
 
     public static Map<String, AttributeValue> sequenceItem(AuditSequence sequence) {
@@ -49,6 +55,8 @@ public final class DynamoDbAuditMapper {
         if (outbox.leaseExpiresAt() != null) item.put("leaseExpiresAtEpochMillis", n(outbox.leaseExpiresAt().toEpochMilli()));
         if (outbox.lastErrorCode() != null) item.put("lastErrorCode", s(outbox.lastErrorCode()));
         item.put("updatedAt", s(outbox.updatedAt().toString()));
+        if (outbox.eventSnapshot() != null) item.put("eventSnapshot", snapshotItem(outbox.eventSnapshot()));
+        if (outbox.claimPurpose() != null) item.put("claimPurpose", claimPurposeItem(outbox.claimPurpose()));
         if (outbox.status() == AuditOutboxStatus.COMPLETED) {
             item.put("expiresAtEpochSeconds", n(outbox.updatedAt().plusSeconds(7L * 24L * 60L * 60L).getEpochSecond()));
         }
@@ -60,13 +68,101 @@ public final class DynamoDbAuditMapper {
                 requiredString(item, "eventId"), requiredString(item, "userId"),
                 requiredLong(item, "sequence"), AuditEventType.fromValue(requiredString(item, "eventType")).name(),
                 optionalString(item, "severity"), Instant.parse(requiredString(item, "timestamp")),
-                (int) requiredLong(item, "schemaVersion"), optionalString(item, "payload"),
+                Math.toIntExact(requiredLong(item, "schemaVersion")), optionalString(item, "payload"),
                 AuditOutboxStatus.valueOf(requiredString(item, "status")),
                 (int) requiredLong(item, "attemptCount"),
                 optionalEpochMillis(item, "nextRetryAtEpochMillis"),
                 optionalString(item, "claimOwnerId"), optionalLong(item, "claimEpoch", 0),
                 optionalEpochMillis(item, "leaseExpiresAtEpochMillis"),
-                optionalString(item, "lastErrorCode"), Instant.parse(requiredString(item, "updatedAt")));
+                optionalString(item, "lastErrorCode"), Instant.parse(requiredString(item, "updatedAt")),
+                item.containsKey("eventSnapshot") ? toSnapshot(item.get("eventSnapshot")) : null,
+                item.containsKey("claimPurpose") ? toClaimPurpose(item.get("claimPurpose")) : null);
+    }
+
+    private static AttributeValue claimPurposeItem(String purpose) {
+        try {
+            return s(ClaimPurpose.valueOf(purpose).name());
+        } catch (IllegalArgumentException exception) {
+            throw new IllegalArgumentException("Invalid or unsupported audit claim purpose");
+        }
+    }
+
+    private static String toClaimPurpose(AttributeValue value) {
+        if (value == null || value.s() == null || !value.equals(s(value.s()))) {
+            throw new IllegalArgumentException("Invalid or unsupported audit claim purpose");
+        }
+        return claimPurposeItem(value.s()).s();
+    }
+
+    private static AttributeValue snapshotItem(AuditEventSnapshot snapshot) {
+        AuditEvent event = snapshot.event();
+        Map<String, AttributeValue> fields = new HashMap<>();
+        fields.put("version", n(snapshot.version()));
+        fields.put("eventId", s(event.eventId()));
+        fields.put("userId", s(event.userId()));
+        fields.put("sequence", n(event.sequence()));
+        fields.put("eventType", s(event.eventType()));
+        fields.put("severity", nullableString(event.severity()));
+        fields.put("actorType", nullableString(event.actorType()));
+        fields.put("actorId", nullableString(event.actorId()));
+        fields.put("targetType", nullableString(event.targetType()));
+        fields.put("targetId", nullableString(event.targetId()));
+        fields.put("operationId", nullableString(event.operationId()));
+        fields.put("recoveryId", nullableString(event.recoveryId()));
+        fields.put("correlationId", nullableString(event.correlationId()));
+        fields.put("timestamp", s(event.timestamp().toString()));
+        fields.put("schemaVersion", n(event.schemaVersion()));
+        fields.put("payload", nullableString(event.payload()));
+        fields.put("eventHash", nullableString(event.eventHash()));
+        fields.put("hashVersion", nullableString(event.hashVersion()));
+        return AttributeValue.builder().m(fields).build();
+    }
+
+    /** Invalid or unknown snapshots must never be treated as absent or as known nulls. */
+    private static AuditEventSnapshot toSnapshot(AttributeValue value) {
+        try {
+            if (value == null || !value.hasM() || !value.equals(AttributeValue.builder().m(value.m()).build())
+                    || !value.m().keySet().equals(SNAPSHOT_FIELDS)) {
+                throw new IllegalArgumentException();
+            }
+            Map<String, AttributeValue> fields = value.m();
+            int version = Math.toIntExact(snapshotLong(fields, "version"));
+            if (version != AuditEventSnapshot.VERSION_1) throw new IllegalArgumentException();
+            AuditEvent event = new AuditEvent(
+                    snapshotString(fields, "eventId", false), snapshotString(fields, "userId", false),
+                    snapshotLong(fields, "sequence"), snapshotString(fields, "eventType", false),
+                    snapshotString(fields, "severity", true), snapshotString(fields, "actorType", true),
+                    snapshotString(fields, "actorId", true), snapshotString(fields, "targetType", true),
+                    snapshotString(fields, "targetId", true), snapshotString(fields, "operationId", true),
+                    snapshotString(fields, "recoveryId", true), snapshotString(fields, "correlationId", true),
+                    Instant.parse(snapshotString(fields, "timestamp", false)),
+                    Math.toIntExact(snapshotLong(fields, "schemaVersion")),
+                    snapshotString(fields, "payload", true), snapshotString(fields, "eventHash", true),
+                    snapshotString(fields, "hashVersion", true));
+            return new AuditEventSnapshot(version, event);
+        } catch (RuntimeException exception) {
+            // Do not expose snapshot contents in error messages or infer a replacement.
+            throw new IllegalArgumentException("Invalid or unsupported audit event snapshot");
+        }
+    }
+
+    private static String snapshotString(Map<String, AttributeValue> fields, String name, boolean nullable) {
+        AttributeValue value = fields.get(name);
+        if (nullable && AttributeValue.builder().nul(true).build().equals(value)) return null;
+        if (value == null || value.s() == null || !value.equals(s(value.s()))) throw new IllegalArgumentException();
+        return value.s();
+    }
+
+    private static long snapshotLong(Map<String, AttributeValue> fields, String name) {
+        AttributeValue value = fields.get(name);
+        if (value == null || value.n() == null) throw new IllegalArgumentException();
+        long result = Long.parseLong(value.n());
+        if (!value.equals(n(result))) throw new IllegalArgumentException();
+        return result;
+    }
+
+    private static AttributeValue nullableString(String value) {
+        return value == null ? AttributeValue.builder().nul(true).build() : s(value);
     }
 
     public static Map<String, AttributeValue> cursorItem(AuditDeliveryCursor cursor) {
@@ -111,17 +207,8 @@ public final class DynamoDbAuditMapper {
                 AuditEventType.fromValue(requiredString(item, "eventType")).name(), optionalString(item, "severity"), optionalString(item, "actorType"),
                 optionalString(item, "actorId"), optionalString(item, "targetType"), optionalString(item, "targetId"),
                 optionalString(item, "operationId"), optionalString(item, "recoveryId"), optionalString(item, "correlationId"),
-                Instant.parse(requiredString(item, "timestamp")), (int) requiredLong(item, "schemaVersion"),
+                Instant.parse(requiredString(item, "timestamp")), Math.toIntExact(requiredLong(item, "schemaVersion")),
                 optionalString(item, "payload"), optionalString(item, "eventHash"), optionalString(item, "hashVersion"));
-    }
-
-    public static String sha256(String canonicalJson) {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonicalJson.getBytes(StandardCharsets.UTF_8));
-            return java.util.HexFormat.of().formatHex(digest);
-        } catch (java.security.NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 is unavailable", exception);
-        }
     }
 
     private static String requiredUserId(Map<String, AttributeValue> item) {
@@ -136,7 +223,11 @@ public final class DynamoDbAuditMapper {
     }
     private static String optionalString(Map<String, AttributeValue> item, String name) {
         AttributeValue value = item.get(name);
-        return value == null ? null : value.s();
+        if (value == null || AttributeValue.builder().nul(true).build().equals(value)) return null;
+        if (value.s() == null || !value.equals(s(value.s()))) {
+            throw new IllegalArgumentException("Invalid string attribute: " + name);
+        }
+        return value.s();
     }
     private static long requiredLong(Map<String, AttributeValue> item, String name) {
         AttributeValue value = item.get(name);

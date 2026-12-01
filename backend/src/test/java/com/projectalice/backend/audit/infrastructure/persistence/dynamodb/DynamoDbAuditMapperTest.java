@@ -2,6 +2,7 @@ package com.projectalice.backend.audit.infrastructure.persistence.dynamodb;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.projectalice.backend.audit.application.AuditEventHashV1;
 import com.projectalice.backend.audit.domain.AuditDeliveryCursor;
 import com.projectalice.backend.audit.domain.AuditEvent;
 import com.projectalice.backend.audit.domain.AuditOutbox;
@@ -70,17 +71,18 @@ class DynamoDbAuditMapperTest {
 
     @Test
     void eventKeyMapperRoundTripAndSha256() {
-        AuditEvent event = new AuditEvent(
+        AuditEvent event = AuditEventHashV1.withHash(new AuditEvent(
                 "event-1", "user-1", 42, "OPERATION_CREATED", "INFO",
                 "SYSTEM", "user-1", "OPERATION", "operation-1", "operation-1", null,
-                "corr-1", AT, 1, "{\"operationId\":\"operation-1\"}",
-                null, "SHA256_V1");
+                "corr-1", AT, 1, AuditEventHashV1.payloadV1("operation-1", "corr-1"),
+                null, null));
         Map<String, AttributeValue> item = DynamoDbAuditMapper.eventItem(event);
 
         assertEquals("USER#user-1#AUDIT#202610", item.get("pk").s());
         assertEquals("2026-10-01T00:00:00.123Z#event-1", item.get("sk").s());
         assertEquals(event, DynamoDbAuditMapper.toEvent(item));
-        assertEquals(64, DynamoDbAuditMapper.sha256("canonical").length());
+        assertEquals(64, event.eventHash().length());
+        assertEquals(AuditEventHashV1.VERSION, event.hashVersion());
     }
 
     @Test
