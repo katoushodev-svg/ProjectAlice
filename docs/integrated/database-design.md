@@ -4647,13 +4647,11 @@ SK = COUNTER
 Audit Outbox PK = OUTBOX#AUDIT#SHARD#<00..07>
 SK = USER#<encodedUserId>#SEQ#<20-digit sequence>#<eventId>
 
-Audit Outbox Shard Lock PK = OUTBOX#AUDIT#LOCK#SHARD#<00..07>
-SK = STATE
-Attributes = ownerId, fencingToken, leaseExpiresAtEpochMillis, heartbeatAtEpochMillis
-
 Delivery Cursor PK = USER#<encodedUserId>#AUDIT#DELIVERY
 SK = CURSOR
 ```
+
+Audit OutboxにShard単位のLock Itemは設けない。複数Workerの競合制御は各Outbox Itemの条件付きClaimと`claimEpoch`によるFencingで行う。他用途のLock契約は変更しない。
 
 Audit Eventの保存先Keyは既存契約を維持する。
 
@@ -4776,11 +4774,46 @@ Checkpoint詳細はOperation METAへ埋め込まない。
 
 Audit Coordination Tableは`pk` / `sk`を使う。Sequence Counterは`lastSequence`, `version`、Delivery Cursorは`lastDeliveredSequence`, `version`を保持する。Audit Outboxは`eventId`, `userId`, `sequence`, `eventType`, `timestamp`, `schemaVersion`, Content-free payload, `status`, `attemptCount`, `nextRetryAtEpochMillis`, `claimOwnerId`, `claimEpoch`, `leaseExpiresAtEpochMillis`を持つ。Counter / CursorにTTLは付けない。成功Outboxは7日保持し、未解決FAILEDはTTLなしとする。
 
+Audit OutboxにClaim用途を示す`claimPurpose`と、元Eventの復元用`eventSnapshot`を追加する。`claimPurpose`は`DELIVERY`または`RECONCILIATION`であり、通常Claimは`DELIVERY`、期限切れ後の照合用再Claimは`RECONCILIATION`を条件付き更新で保存する。照合用再Claimがさらに期限切れになっても`RECONCILIATION`を維持する。配送TransactionのOutbox更新は`claimPurpose = DELIVERY`を必須条件とし、Owner / Epoch / Leaseも検証する。Retry回数は照合Claimでは増加しない。用途が欠落した旧Claimを通常配送の権限とみなさない。
+
+`eventSnapshot`はVersion付きMapとし、Eventの全属性を生成元が根拠を持って明示する。Snapshot Version 1は必須属性に加え、意図的に値がない任意属性をDynamoDBの明示的なNULLで保存し、欠落・不明・未対応Versionと区別する。元のEvent属性とOutbox基本属性は矛盾してはならない。旧ItemのSnapshot欠落・不完全・未知Versionは自動配送せず、推測移行しない。新属性は新しいState・GSI・Shard Lockを導入しない。
+
+**Audit Event Hash Version 1仕様候補（未承認）:** 以下は具体化した候補であり、人間の承認前のため確定仕様ではない。
+
+- RFC 8785 (JCS)でCanonical JSONを生成し、SHA-256をUTF-8バイト列へ適用して小文字16進数で保存する。Version識別子候補は`JCS_SHA256_V1`。未知Versionは`UNSUPPORTED_VERSION`とし、過去Versionの検証器は維持する。
+- 固定メンバーは`eventId`, `userId`, `sequence`, `eventType`, `severity`, `actorType`, `actorId`, `targetType`, `targetId`, `operationId`, `recoveryId`, `correlationId`, `timestamp`, `schemaVersion`, `payload`。`eventHash`, `hashVersion`と運用管理属性を除外する。必須は`eventId`, `userId`, `eventType`, `timestamp`, `sequence`, `schemaVersion`。`severity`, Actor / Target, `recoveryId`等は任意であり、欠落・NULLはJSON `null`に統一する。`operationId`と`correlationId`はEvent Type別Payload Schemaに従う。
+- Payload Schema Version 1候補の対象は`OPERATION_CREATED`と`OPERATION_PROCESSING_STARTED`。Payloadは必須文字列`operationId`, `correlationId`を持つJSON Objectとし、Event本体の同名フィールドとの一致を要求する。余分なプロパティ、NULL、重複キー、不正JSONは拒否する。不正JSONは`INVALID_EVENT`。他のEvent Typeや未確認の構造を推測追加しない。JSON生成には実装時にライブラリを使い、Factoryの文字列手組みを用いない。
+- SequenceはCanonical投影上の10進文字列。Domainの`long`およびDynamoDB Number型は変更しない。TimestampはEvent属性の完全値をUTC・ISO 8601・小数秒9桁固定で表す。Instantのナノ秒を保持し、丸め・切り捨てなし、不足桁はゼロ埋め。Event Keyの既存ミリ秒精度形式は維持する。Unicode正規化はしない。
+- EventとSnapshotに同一`eventHash`・`hashVersion`を永続化前に生成・保存する。両属性はペアで管理し、片方のみは不整合。Event / Snapshot不一致は正常配送不可、未知Versionは`UNSUPPORTED_VERSION`。
+- 既存HashをVersion 1準拠とみなさず、一括再計算・書換えをしない。承認後の新規Eventから適用し、Hash未設定Eventは`VALID`としない。既存データの再計算は独立した信頼できる証拠がある場合のみ検討する。
+
+**残る判断事項:** 本候補の人間による承認、実DBの分布・移行対象件数、独立証拠の要件。実DBの調査前に移行対象・件数を確定しない。Hash未検証配送を本番で許可しない。
+
 すべての生成元は同じUser Sequence発行処理を呼ぶ。業務Transactionは、業務Table上の必要ActionにAudit Coordination TableのCounter Conditional UpdateとOutbox Conditional Putを加える。Conversation業務TransactionはConversation Table + Audit Coordination Table、Memory Operation TransactionはMemory Table + Audit Coordination Tableを使い、ConversationとMemoryの業務Itemを同一Transactionへ含めない。Audit EventはAudit Event Tableへ配送するときだけ作成する。
 
-Counter競合ではStrong Readして最新Version / SequenceでTransactionを組み立て直す。同じEvent IDで作成結果が不明な場合はOutboxのSequence KeyをStrong Readして照合する。Delivery Workerは`event.sequence = lastDeliveredSequence + 1`の場合のみAudit Eventを保存し、Event Put、Outbox `COMPLETED`、Cursor更新を一Transactionで確定する。Event Put条件はEvent ID未使用、Cursor条件は直前Sequence一致とする。後続イベントが別ShardにあってもCursorが進むまで配信しない。
+Counter競合ではStrong Readして最新Version / SequenceでTransactionを組み立て直す。同じEvent IDで作成結果が不明な場合はOutboxのSequence KeyをStrong Readして照合する。Delivery Workerは`event.sequence = lastDeliveredSequence + 1`の場合のみAudit Eventを保存し、Event Put、Outbox `COMPLETED`、Cursor更新を一Transactionで確定する。Event Put条件は完全PK/SKが未使用、Cursor条件は直前Sequence一致とする。後続イベントが別ShardにあってもCursorが進むまで配信しない。
 
 FAILED Eventで後続Sequenceを止める。管理者解決は原因を修正して同じEvent ID / Sequence / Payloadを再配信し、Cursorを連続進行させる。Sequenceを飛ばす、推測Eventを作る、FAILEDを削除する操作は禁止する。監査記録訂正は新Sequenceの別Eventで行う。
+
+Audit Delivery Workerは固定8 Shardを使用し、GSI / LSI、Shard Lock、永続Scan Cursorを追加しない。Pollingは5分間隔、Query Page Sizeは100、`LastEvaluatedKey`で継続する。1 Worker・1 Polling・1 Shardの予算は評価したItem最大100件とし、COMPLETED / FAILED / Sequence待ち / 保留も含める。取得・評価・Claim・配送完了の件数は別々に計測する。Shard Cursorはプロセス内で保持し、並列はWorkerインスタンス単位で最大4 Shardとする。複数Worker全体の並列制限、厳密な公平性、再起動をまたぐ公平性、最大待機時間は保証しない。
+
+OutboxのClaim Owner IDはWorker Instance UUID、Leaseは60秒、Heartbeatは20秒。Claim成功ごとに`claimEpoch`を1増加してFencingする。`attemptCount`は初回配送を除くRetry枠の消費回数で、通常の`RETRY_WAIT`からのRetry Claim成功時のみ原子的に増加する。Lease切れ再Claimと結果照合では増加しない。Retryは最大5枠で、5枠消費後も照合目的の再Claimは可能だが新しい配送Retryは行わない。5回目のRetryが確定して失敗した場合はFAILEDとし、結果不明または未配送は保留・照合して管理者対応とする。
+
+分類不明、Transaction結果不明、整合性調査は既存の`RETRY_WAIT`と`lastErrorCode`で区別し、保留コード、コード欠落またはRetry時刻欠落のItemは通常Claimしない。保留対象を通常配送Retryに進ませず、条件付き更新または期限切れ再Claimによる旧WorkerのFenceを確定してから照合する。照合不能の場合は自動配送せず、管理者による解決・再開には認可と操作記録を要する。DB障害で保留更新が不可能な場合、保留の永続化やDB外通知の到達を保証できない。`lastErrorCode`は既存実装が保持する属性であり、未登録の旧Itemや欠落値は安全側に扱う。
+
+Eventは完全PK/SKとEvent ID、User ID、Sequence、Event Type、Severity、Timestamp、Schema Version、Payloadを照合し、Actor、Target、Operation ID、Correlation ID、Hash等も復元可能な範囲で照合する。必要な同一性を確認できない場合や内容不一致は保留する。既存Eventを上書きせず、Event Putを省略した2 Action修復を行わない。完全キーの条件付きPutだけでは、同一Event ID・異なるキーの全体一意性を保証しない。取消理由が不明、空、Action数と不一致または未知の場合はUNKNOWNとして保留する。
+
+Audit専用BackoffのRetry番号`n = 1..5`の指数上限は`min(60秒, 5秒 × 2^(n-1))`とし、Equal Jitterで上限の半分以上・上限未満の待機を選ぶ。`nextRetryAt`は確定した失敗時刻と待機時間から計算し、Clockと乱数源は注入可能とする。Polling経路では次の5分Polling以降が実際のRetry開始契機となる。通常経路のStreamsとの共通Claimは維持する。Recovery固有の15分制限は適用しない。
+
+**確定Worker分類・状態遷移:** 一時的障害は承認済みコード・確定したDynamoDB応答の場合のみ最大5枠Retry、恒久的障害は`FAILED`、Transaction結果不明は保留してFence後Reconciliation、整合性異常・照合不能は保留して管理者調査とする。例外クラスだけで分類しない。`ConditionalCheckFailed`は`NOT_ELIGIBLE`として再読取り・再評価する。`TransactionCanceledException`は3 ActionそれぞれのCancellation Reasonを検査し、理由の欠落、空、未知、Action数不一致、または結果の確実性が不足する場合は保留する。Action理由が不明なまま自動配送・Retry・FAILED確定を行わない。
+
+状態遷移は`PENDING`初回Claim、`PROCESSING`配送中、`RETRY_WAIT`通常Retryまたは保留、`FAILED`管理者解決待ち、`COMPLETED`終端とする。保留は既存`RETRY_WAIT`と属性で表す。通常Retryは承認済み一時障害コードおよび`nextRetryAt`があり、時刻到達かつ`attemptCount < 5`の場合のみ許可する。保留コード、未知/欠落コード、`nextRetryAt`欠落は通常Claimしない。初回配送は回数外、Retry Claim成功だけが回数を増やし、5回目の確定失敗はFAILEDとする。5枠後の未配送・結果不明はFAILEDにせず保留する。
+
+期限切れ`PROCESSING`と保留`RETRY_WAIT`はReconciliation Claimで取得可能とし、先に条件付きEpoch更新で旧WorkerをFenceしてから照合する。照合ClaimはRetry回数を増やさない。Event・Outbox・Cursorを一貫して確認し、結果不明・不一致・照合不能なら自動配送しない。`FAILED`は通常Claim対象外とし、管理者復旧機能がない間は自動再開しない。
+
+配送成功はEvent Put、Outbox `COMPLETED`更新、Delivery Cursor更新の3 Actionを一つのDynamoDB Transactionで行う。Owner、`claimEpoch`、Lease、`claimPurpose=DELIVERY`、SequenceとCursor条件を検証する。Sequence 1のCursor初期化はCursor不在が条件成立した場合のみ第3 Actionで行う。既存Eventに対する2 Action修復は禁止する。Transaction応答不明時は無条件に再配送せず、Fence後Reconciliationへ進める。
+
+Pollingは5分間隔、8 Shard、Query Page Size 100、1 Worker・1 Polling・1 Shardあたり評価上限100、Workerインスタンス単位で最大4 Shard並列とし、Streamsと同じClaim処理を使う。Shard Lock、GSI、永続Scan Cursorは追加しない。コード上は`JCS_SHA256_V1` Hash生成、Hash・Payload Schema・Event Snapshotの検証、およびWorker配送前検証を実装済みである。ただしHash V1の設計は未承認で、AWS実環境での検証も未完了のため、本番配送経路を有効化しない。
 
 ### 49.10 Retention and Cleanup
 

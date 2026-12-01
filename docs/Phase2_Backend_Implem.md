@@ -231,23 +231,23 @@ SK: <timestamp>#<auditId>
 - 重要AuditにはTransactional Outboxを採用する。
 - 業務データとAudit Outboxを同一DynamoDB Transactionで保存する。
 - DynamoDB Streamsを通常経路、定期Pollingを補完経路とする。
-- Event IDの一意性とOutbox状態で重複排除する。
+- Event IDとOutbox状態で重複を検出する。Event Putは完全PK/SKの未使用を条件とし、同一Event ID・異なるキーの全体一意性はこの条件だけでは保証しない。
 - Outbox Retryは最大5回。
-- 上限到達後はFAILEDとして保持し、管理者通知・手動再処理を行う。
+- 5回目のRetryが確定して失敗した場合はFAILEDとして保持し、管理者通知・手動再処理を行う。5枠消費後に結果不明または未配送の場合は失敗と断定せず、保留・照合して管理者対応とする。
 - 成功済みOutboxは7日保持。
 - FAILED Outboxは管理者解決まで削除しない。
 - Outboxは固定Shardに分散する。
 - 初期Shard数：8。
 - `shardId = hash(eventId) % 8`
 - Polling：5分間隔。
-- 1回あたり各Shard最大100件。
-- 最大4 Shard並列。
-- Shard単位の分散Lockを使用する。
+- 1 Worker・1 Polling・1 Shardあたり評価最大100件。COMPLETED / FAILED / Sequence待ち / 保留も含め、取得・評価・Claim・配送完了は別々に計測する。
+- 最大4 Shard並列はWorkerインスタンス単位であり、複数Worker全体の制限ではない。
+- Audit専用Shard Lockは使用しない。Outbox Itemの条件付きClaimと`claimEpoch`でFencingする。
 - Audit Event / Outboxの最大サイズ：64KB。
 - 64KB超過時に切り捨てない。
 - 64KB超過は関連業務処理の失敗とする。
 - S3保存等の代替方式は採用しない。
-- Throttling等はExponential Backoff + Jitterで最大5回Retryする。
+- Throttling等はAudit専用のExponential Backoff + Equal Jitterで初回配送を除き最大5回Retryする。指数上限は初回5秒、最大60秒とし、待機は上限の半分以上・上限未満から選ぶ。`nextRetryAt`は確定失敗時刻と待機時間から算出し、Clockと乱数源は注入可能とする。Polling経路では実際のRetry開始は次の5分Polling以降となる。
 - Mutable Sequence Counter / Audit Outbox / Delivery CursorはAudit Coordination Table、Audit Eventは専用Append-only Audit Event Tableに配置する。Key MapとTransaction境界は横断設計③およびdatabase-design.md §49.9を正とする。
 - Conversation業務TransactionはConversation + Audit Coordination、Memory業務TransactionはMemory + Audit Coordinationとし、ConversationとMemoryの業務Itemを同一Transactionへ含めない。
 
@@ -778,8 +778,8 @@ SK: <timestamp>#<auditId>
 - 重要業務データとOutboxを同一Transactionで保存する。
 - Outbox登録失敗時は関連業務処理をCommitしない。
 - Event IDは業務処理時に生成し、Retry・再配信でも変更しない。
-- Audit TableではEvent IDのConditional Putで重複排除する。
-- Audit保存後にOutboxを処理済みにする。
+- Audit Event Putは完全PK/SKの未使用を条件とし、既存Eventを上書きしない。同一Event ID・異なるキーの全体一意性はこの条件だけでは保証しない。
+- Audit Event Put・Outbox COMPLETED更新・Delivery Cursor更新を同一Transactionで確定する。
 - Worker停止後も重複登録しない。
 
 Outbox状態：
@@ -811,16 +811,21 @@ Outbox状態：
 
 - DynamoDB Streamsを通常配送経路とする。
 - PollingはFallback・未処理イベント再発見・配信漏れ補完に使う。
-- Polling：5分間隔、各Shard最大100件、最大4Shard並列。
+- Polling：5分間隔、Query Page Size 100。1 Worker・1 Polling・1 Shardあたり最大100件を評価し、最大4 ShardをWorkerインスタンス単位で並列処理する。
 - 初期Shard数：8。
+- `LastEvaluatedKey`でページを継続し、Shardごとにプロセス内Cursorを保持する。永続Scan Cursor、GSI、Audit専用Shard Lockは追加しない。厳密な公平性、再起動をまたぐ公平性と最大待機時間は保証しない。
 - StreamsとPollingで共通Claim機構を使う。
 - 同一Eventの二重処理を防止する。
+- Worker Instance UUIDをOwnerとし、Lease 60秒・Heartbeat 20秒。Claim成功ごとに`claimEpoch`を1増加する。`attemptCount`は初回を除くRetry枠で、通常の`RETRY_WAIT`からのRetry Claim成功時のみ増加する。Lease切れ再Claim・結果照合では増加しない。
+- 5枠消費後も照合目的の再Claimは可能だが、新しい配送Retryは行わない。5回目のRetry確定失敗はFAILEDとし、未配送・結果不明は保留・照合して管理者対応とする。
+- 分類不明・Transaction結果不明・整合性調査は既存`RETRY_WAIT`と`lastErrorCode`で区別する。保留コード、コード欠落、Retry時刻欠落は通常Claimしない。旧WorkerをFenceしてから照合し、照合不能なら自動配送しない。管理者解決・再開は認可と操作記録を必要とする。
+- 配送完了はEvent Put・Outbox COMPLETED更新・User Delivery Cursor更新の3 Actionを同一Transactionで行う。完全PK/SKと必要属性を照合し、既存Eventの上書きおよびEvent Putを省略した2 Action修復は禁止する。取消理由が不明、空、Action数と不一致または未知の場合はUNKNOWNとして保留する。
 
 ## 5.5 Audit保存障害
 
 - 業務データとOutboxのTransaction成功時点で業務処理は成立する。
 - Audit Tableへの転送失敗だけを理由に業務データをRollbackしない。
-- 最大5回Retryし、上限後はFAILED保持・管理者通知。
+- 初回配送を除き最大5回Retryし、5回目の確定失敗はFAILED保持・管理者通知。5枠消費後の未配送・結果不明は保留・照合して管理者対応とする。
 - Audit欠落の可能性はR-10 Gap Reconciliationへ連携する。
 - Memory機能への影響はSeverityと整合性リスクに応じて制御する。
 
@@ -845,7 +850,33 @@ Outbox状態：
 - 元データ・Hashを保持し、管理者が調査・修復判断する。
 - 修復履歴は新しいAudit Eventとして記録する。
 
-## 5.8 外部監査保全サービス
+#### Hash Version 1 仕様候補（未承認）
+
+以下を実装可能な候補として具体化する。記載内容は人間の承認前の候補であり、既存仕様の確定・承認を意味しない。
+
+- Canonical JSONはRFC 8785 (JCS)、Hash AlgorithmはSHA-256とする。JCS出力のUTF-8バイト列をHashし、小文字16進数で保存する。Version識別子候補は`JCS_SHA256_V1`。過去Versionの検証器は維持し、未知Versionは`UNSUPPORTED_VERSION`とする。
+- 固定メンバーは`eventId`, `userId`, `sequence`, `eventType`, `severity`, `actorType`, `actorId`, `targetType`, `targetId`, `operationId`, `recoveryId`, `correlationId`, `timestamp`, `schemaVersion`, `payload`。`eventHash`・`hashVersion`と運用管理属性は含めない。`eventId`, `userId`, `eventType`, `timestamp`, `sequence`, `schemaVersion`は必須。`severity`, Actor / Target, `recoveryId`等は任意とし、欠落とNULLをCanonical投影上のJSON `null`に統一する。`operationId`と`correlationId`の必須性はEvent Type別Payload Schemaに従う。
+- Payload Schema Version 1候補は`OPERATION_CREATED`と`OPERATION_PROCESSING_STARTED`に適用し、JSON Objectの必須文字列`operationId`, `correlationId`のみを許可する。両値はEvent本体の同名属性と一致必須。余分なプロパティ、NULL、重複キー、不正JSONは拒否し、JSON解析不能は`INVALID_EVENT`とする。未確認のEvent TypeやPayload形式を追加しない。生成時のJSON文字列手組みはエスケープ不備の可能性があるため、実装時はJSONライブラリで生成する。
+- `sequence`はCanonical投影上で10進文字列とし、Domainの`long`型とDynamoDBのNumber型は変更しない。
+- `timestamp`はEvent属性の完全値を使用し、UTC・ISO 8601・小数秒9桁固定で表す。`Instant`のナノ秒を保持し、丸め・切り捨ては行わず、不足桁はゼロ埋めする。DynamoDB Event Keyの既存ミリ秒精度形式は変更しない。Unicode正規化は行わない。
+- EventとSnapshotには同一の`eventHash`と`hashVersion`を保存し、Hashは両者の永続化前に生成する。2属性はペアとして管理し、片方のみ存在する状態は不整合。Event / Snapshot間の不一致は正常配送不可、未知Versionは`UNSUPPORTED_VERSION`とする。
+- 既存Hashを本候補準拠とみなさず、一括再計算・書換えをしない。正式仕様承認後の新規Eventから適用する。Hash未設定Eventは`VALID`とせず、既存Eventの再計算は独立した信頼できる証拠がある場合のみ検討する。
+
+**残る判断事項:** 本候補への人間の承認、実DBの既存データ分布・移行対象件数、独立した信頼できる証拠の要件。Payload Schema Version 1は現行Factoryで確認できた2 Event Typeだけを対象とし、他形式の既存データが見つかった場合は推測で包含せず別途判断する。Hash未検証配送は本番で許可しない。
+
+## 5.8 Audit Outbox Workerの確定実装契約
+
+Audit Outboxは`PENDING → PROCESSING → COMPLETED`、または確定障害に伴う`RETRY_WAIT` / `FAILED`で処理する。`RETRY_WAIT`は一時Retryと保留の双方に使い、保留コード・未知/欠落コード・`nextRetryAt`欠落を通常Retryしない。初回配送はRetry回数に含めず、Retry Claim成功時のみ`attemptCount`を増やし、最大5回とする。5回目の確定失敗は`FAILED`、結果不明・未配送は保留し、FAILEDは管理者解決待ちとする。
+
+障害分類は例外クラスだけで決めず、DynamoDB応答、Cancellation Reasons、処理結果の確実性に基づく。一時的障害は最大5回Retry、恒久的障害は`FAILED`、結果不明は保留してFence後にReconciliation、整合性異常は保留して管理者調査とする。`ConditionalCheckFailed`は`NOT_ELIGIBLE`として状態を再評価する。Transaction取消理由がAction数と一致しない、空、未知、または不明なら自動Retryせず保留する。
+
+Retry BackoffはAudit専用Equal Jitter。指数上限は5/10/20/40/60秒、待機時間は上限の半分以上かつ上限未満とし、Clockと乱数源を注入する。Lease切れ再Claim・Reconciliation ClaimではRetry回数を増加させない。
+
+DeliveryはEvent Put、Outbox `COMPLETED`更新、Delivery Cursor更新の3 Actionを単一Transactionで確定する。Owner、Epoch、Lease、`claimPurpose=DELIVERY`、Sequence / Cursor条件を検証し、Event Putを省略する修復は禁止する。Transaction結果不明、Event/Outbox/Cursorの不一致、照合不能では自動配送しない。旧WorkerをFenceした後にEvent・Outbox・Cursorを照合する。
+
+Pollingは5分間隔で固定8 Shard、Query Page Size 100、1 Worker・1 Polling・1 Shardあたり最大100件評価、Workerインスタンスごと最大4 Shard並列とする。StreamsとPollingは同一Claim機構を使う。GSI、Shard Lock、永続Scan Cursor、新しいStateは追加しない。Event HashのCanonical JSON仕様・検証が未確定の間は本番配送を有効化しない。管理者認可・操作記録・復旧機能が未実装の間は自動復旧しない。
+
+## 5.9 外部監査保全サービス
 
 - Audit EventのHashをDynamoDBとは独立したサービスへ保存する。
 - Alice Backend / Audit Workerとは別プロセス・コンテナ。
@@ -1274,8 +1305,8 @@ Q21-A：
 | Audit Outbox Retry           | 最大5 Retry            |
 | Execution Outbox Retry       | 最大5 Retry            |
 | Outbox Polling               | 5分                  |
-| Polling件数                    | 1Shard最大100件        |
-| Polling並列                    | 最大4Shard            |
+| Audit Polling評価件数            | 1 Worker・1 Polling・1 Shard最大100件 |
+| Audit Polling並列               | Worker単位で最大4 Shard |
 | 初期Outbox Shard               | 8                   |
 | Relation整合性検査                | 24時間ごと              |
 | Audit Gap検査                  | 24時間ごと              |
