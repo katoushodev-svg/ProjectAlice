@@ -1138,6 +1138,14 @@ Allowed DeviceはiPhoneに限定しない。同じAPI ContractとCredential Life
 | Windows | Credential Manager |
 | 将来の対応Platform | OS標準の同等Secure Storage。未提供ならPrivate LAN利用不可 |
 
+### 31.7 Phase 2 Human Session Boundary
+
+The Phase 1 `LOOPBACK_ONLY` profile remains unauthenticated for Phase 1 operations. This does not authorize unauthenticated access to Phase 2 USER-scoped operations. Phase 2 operations require a valid Human Session on every profile, and the Backend derives the fixed OWNER User ID from that Session. Session issuance requires a valid Allowed Device Credential; Backend binds the verified Device ID to the configured fixed OWNER. A Phase 1 endpoint must not be used as an unauthenticated fallback for a Phase 2 operation. In `PRIVATE_LAN_SECURE`, Phase 2 operations require both the existing Allowed Device Credential and the Human Session. No separate human authentication is used. Each API operation declares its required authentication boundary in the API contracts (`docs/api-design.md` and `docs/integrated/api-design.md`).
+
+The existing Allowed Device Credential schema and lifecycle remain unchanged. This subsection is the Phase 2 extension to the accepted Phase 1 boundary; it does not introduce a multi-user Phase 1 mode.
+
+The Phase 1 Security Event Log remains auxiliary evidence. For Phase 2 Security state changes, the authoritative audit record is the matching R-09 Audit Outbox item committed in the same DynamoDB transaction as the state mutation. This reuses the accepted Audit Coordination Table and does not add a generic Audit Table. User and System Scope are distinct; a pre-authentication event must not be assigned a fabricated User ID. System Scope key layout and its current Event/integrity compatibility gate are defined in `docs/integrated/database-design.md` §49.9 and `docs/security-design.md` §31.17.
+
 Backendと同じMac上のDesktop版は`LOOPBACK_ONLY`を利用できる。別Machineから接続するDesktop版は`PRIVATE_LAN_SECURE`を必須とする。Internet / Cloud Accessへ本Token方式をそのまま昇格せず、Section 19のPromotion Gateで再設計する。
 
 ---

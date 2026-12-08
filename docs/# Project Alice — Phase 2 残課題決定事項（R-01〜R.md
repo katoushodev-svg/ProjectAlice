@@ -1,8 +1,33 @@
 # Project Alice — Phase 2 設計決定事項（R-01〜R-20・横断設計）
 
 - 対象：R-01〜R-20、横断設計①〜⑧。本文に収録した決定事項と、別資料参照・未決事項を区別する。
-- 状態：R-01〜R-20は決定済み。横断設計①・②・④〜⑥は決定済み。横断設計③は部分決定（Hash V1の具体候補は承認待ち）。横断設計⑦・⑧も部分決定で、未確定事項を残す。
+- 状態：R-01〜R-20は決定済み。横断設計①・②・④〜⑥は決定済み。横断設計③は部分決定（Hash V1の具体候補は承認待ち）。横断設計⑦・⑧のPhase 2最小Security / Privacy設計契約は確定済み。G-01-B設計GateはCLOSED、実装GateはOPEN。
 - 用途：Phase 2実装・詳細設計・横断レビューの参照資料。記載範囲外の詳細や未決事項を確定仕様とは扱わない。
+
+## Phase 2最終スコープ決定の追記（2026-12-05）
+
+この追記は、R-01〜R-20および横断設計の既存要件を無断で削除・変更せず、Phase 2で実装する範囲と後続Phaseへ移す範囲を明確にする。既存の機能安全性、データ整合性、障害時の安全停止・復旧要件は維持する。旧記述のうちPhase 2から外れる運用要件は、後続Phaseの設計資産として保持する。この追記と同期したPhase 2 Backend実装計画を、以後のPhase 2 Backend実装基準とする。
+
+- Q1：A — ローカル保存＋ユーザーによる外部保管。
+- Q2：A — Authentication / Authorization / Scope / Privacy Permissionの最低限をPhase 2で完成。
+- Q3：B — Notification Outbox / WorkerまでPhase 2で実装。
+- G-01-A Backup / Restore：基本方針確定、詳細契約の整合確認。
+- G-01-B Security / Privacy：設計Gate CLOSED、実装Gate OPEN。System Scope Audit契約は`security-design.md` §31.19、物理キー・Transactionは`integrated/database-design.md` §49.9を参照。実装とテストは未完了。
+- G-01-C Recovery Notification：方針確定、R-13仕様に従って実装。
+- G-01-D API Error Contract：基本方針確定、既存仕様との整合確認。
+- R-13 Recovery NotificationはPhase 2必須。Notification Outbox / WorkerはBackend内で実行し、Claim / Lease / Fencing、Recipient別送信状態、Recovery ID + Event IDによる重複排除、Severity別通知、最大5回Retry、未送信・未解決状態の保持、Pending / Stale検査を含め、既存要件を維持する。
+- R-17 Phase 2範囲は手動の暗号化Memory Backup / Restore。Archiveはローカル保存し、ユーザーが外部保管する。自動Backup、Cloud Backup、NASへの自動二重保存、複数端末同期、Conversation History Backupは後続Phaseへ移す。手動Backup / Restoreの暗号化、検証、権限制御、失敗時保護は維持する。
+- R-12 CleanupはPhase 2で扱うデータ種別に限定する。未解決Operation / Recovery / Hold / Restore依存の削除保護、条件付き更新、再開・整合性検証は維持する。
+- 横断設計⑦ Security / Identity / Authorizationと⑧ Privacy / Data Governanceの最低限はPhase 2必須。確定した最小統合契約は`security-design.md` §31.18〜31.19を正とする。カテゴリ別Payload分類が未確定のデータはDefault Denyとする。
+- R-14のBackendと独立したWorkerプロセス、Worker種別ごとの独立Runtime、高度なResource Isolation、R-11の高度Monitoring、R-19 Recovery Conversationは後続Phase。ただしBackend内Workerの状態永続化、Fencing、再起動後の安全な再開、およびR-04/R-05で定める通常Conversation継続・Memory安全停止はPhase 2で維持する。R-13 Notification WorkerはBackend内で実行する。
+- External Audit Preservationは、Audit永続化、Transactional Outbox、承認済みIntegrity検証、配送状態、Retry / Hold、重大異常の検知・記録をPhase 2に残す。外部監査保全サービスとの自動連携、別マシンへの自動複製、高度な外部保全運用は後続Phaseへ移す。Audit Hash V1はコード上の実装状況と設計承認状態を分け、未承認の仕様を承認済みとして扱わない。
+
+### 変更履歴
+
+| 日付 | 変更 | 理由 |
+|---|---|---|
+| 2026-12-05 | Q1〜Q3の確定判断、G-01状態、R-13 Backend内Worker、R-14独立プロセス後続化、External Audit PreservationのPhase 2境界を追記。 | ユーザー確定回答を正式な実装範囲に反映し、Worker責務と外部保全のPhase境界を明示するため。 |
+| 2026-12-06 | G-01-B最小統合とR-09 System Scope Audit契約を正本へ統合。設計Gate CLOSED、実装Gate OPENを明記。 | `SYSTEM_SHA256_V1`とSecurity Event契約を確定し、`JCS_SHA256_V1`候補を変更せずに設計上のBlockerを解消するため。 |
 
 ---
 
@@ -184,6 +209,8 @@
 
 # R-11 Audit Monitoring
 
+**Phase 2適用範囲：** 高度なMetric収集、統計的異常検知、Dashboard、詳細な監視設定管理は後続Phaseへ移す。基本のAudit完全性、重大な異常の安全停止、未解決状態の保持およびR-13の必須通知はPhase 2で維持する。
+
 1. Outbox・監査ログの整合性に加え、DynamoDBエラー率・スロットリング・処理時間・リソース状況を監視する。
 2. 監視メトリクスは1分間隔で収集し、重大イベントは即時記録する。
 3. 監視メトリクス・異常履歴ともDynamoDBに保存する。CloudWatchは必須構成に含めない。
@@ -206,6 +233,8 @@
 20. 最大5回再試行し、未保存データを保持して後から再保存する。
 
 # R-12 Operation Cleanup
+
+**Phase 2適用範囲：** Cleanup対象はPhase 2で実装するOperation、History、Binding、Memory、Relation、Preference、KW_V1関連データに限定する。未解決Operation / Recovery / Hold / Restore依存を削除しない条件、Fencing、再開、削除後検証は維持する。Phase 2に存在しない将来Data TypeのCleanupは後続Phaseで追加する。
 
 1. DynamoDB TTL＋定期バッチによる補完を採用する。
 2. 終端状態・完了日時を基本に、削除前に関連データ整合性を確認する。
@@ -230,6 +259,8 @@
 
 # R-13 Recovery Notification
 
+**Phase 2適用範囲：必須。** Notification Outbox / WorkerはBackend内で実行する。通知対象、Severity、Recipient別送信状態、Recovery ID + Event IDによる重複排除、最大5回Retry、未送信・未解決状態の保持、Pending / Stale検査、Transactional Outbox、Claim / Lease / Fencing、Streams / Polling等の既存要件を維持する。通知チャネルの具体方式は別途設計する。R-14の独立Workerプロセス・Runtime化・高度Resource Isolationは後続Phase。
+
 1. Recoveryの内容・重大度に応じて通知対象を変更する。通常の自動Recoveryは管理者向け、ユーザー操作が必要・DISABLED遷移時はユーザーにも通知、軽微な内部修復は記録のみ。
 2. 開始・重大な状態変化・終了時に通知する。通常の再試行ごとは通知しない。
 3. 状態・対象Operation・影響範囲・原因・対応状況・次のアクションを通知する。管理者向けとユーザー向けで情報を分け、内部エラーやスタックトレースは通常通知に含めない。
@@ -243,7 +274,7 @@
 11. 通知専用DynamoDBテーブル＋Auditテーブルの両方に保存し、イベントIDで関連付ける。
 12. PENDING / SENDING / SENT / FAILEDに加え、再試行待ち・期限超過・手動対応待ちを管理する。通知先ごとに独立状態とする。
 13. Recovery状態変更とOutboxイベント作成を同一DynamoDB Transactionで実行し、Transactional Outboxで配送分離する。
-14. DynamoDB Streams＋定期ポーリング＋独立した通知Workerを採用する。
+14. DynamoDB Streams＋定期ポーリング＋Backend内で独立して動作するNotification Workerを採用する。独立プロセス・Runtime化はR-14の後続Phase範囲とする。
 15. 条件付きClaim＋Lease＋Fencing Tokenで同時実行と古いWorker更新を防止する。
 16. 通知先・重大度ごとに処理し、通知先ごとの並列数・バッチサイズを設定する。CRITICALを優先する。
 17. Lease期限切れ後の再取得＋チェックポイント再開＋送信先側の冪等性キーを採用する。送信先が未対応なら内部イベントIDで重複排除する。
@@ -252,6 +283,8 @@
 20. 定期的に未完了・長時間滞留イベントを確認し、送信先結果と照合する。自動修復可能な不整合は修復し、それ以外は管理者対応とする。
 
 # R-14 Runtime Isolation
+
+**Phase 2適用範囲：** Backendとは別プロセスの独立Runtime、個別Resource上限、独立Lifecycle等は後続Phaseへ移す。Phase 2でもBackend内Workerの永続状態、Lease/Fencing、Checkpoint、Backend再起動後の照合・安全な再開はR-01/R-05に従って必須とする。
 
 1. WorkerをBackendとは別プロセスとして分離する。
 2. Workerごとに独立して停止・再起動し、再起動回数に上限を設ける。
@@ -317,7 +350,7 @@
 
 # R-17 Backup Export / Restore
 
-**Phase 2適用範囲：** 手動による暗号化Memory Backupと手動によるMemory Restoreを対象とする。自動Backup、Cloud Sync、マルチデバイス同期、Conversation History BackupはPhase 2対象外とする。日次・月次の自動生成、Retention世代運用、定期検証などの自動Backup運用項目は後続Phase向けの決定事項として保持する。
+**Phase 2適用範囲：** 手動による暗号化Memory Backupと手動によるMemory Restoreを対象とする。Archiveはローカル保存し、ユーザーが外部保管する。自動Backup、Cloud Backup、NASへの自動二重保存、複数端末同期、Conversation History BackupはPhase 2対象外とし、後続Phase向けの決定事項として保持する。手動操作に必要な暗号化、Archive検証、Restore前後の整合性・権限制御・失敗時保護はPhase 2で維持する。日次・月次の自動生成、世代運用、定期検証等は後続Phaseとする。
 
 1. Memory本体＋Relation＋Preference＋検索インデックスをバックアップする。
 2. 稼働中に整合性のあるスナップショットを確定し、差分バックアップを組み合わせる。
@@ -364,6 +397,8 @@
 20. Memory本体・ユーザー承認・旧Memoryとの関連付け・Relation・検索インデックスを確認し、Recovery Verification・監査記録保存まで完了した場合に正常完了とする。
 
 # R-19 Recovery中の会話
+
+**Phase 2適用範囲：** Recovery専用の一時会話領域、Conversation Merge、Recovery Conversation UI等は後続Phaseへ移す。通常Conversation継続とRecovery中のMemory安全停止・再要求案内など、R-04/R-05で定める基礎動作はPhase 2で維持する。Conversation History BackupはPhase 2対象外。
 
 1. Recovery中も会話を継続し、Recovery状態を通知する。Memory関連要求を記録し、完了後に再要求を案内する。
 2. Recovery開始前に取得済みのMemoryコンテキストは、整合性確認できた場合のみ利用する。
@@ -980,8 +1015,8 @@ DynamoDBの全体Scanは、テーブル全体のスナップショット整合�
 | 横断設計④ Audit Event Association Model | 決定済み |
 | 横断設計⑤ Backup / Restore Model | 決定済み（Phase 2適用範囲は手動暗号化Backup / Restore） |
 | 横断設計⑥ Data Lifecycle / Retention Model | 決定済み |
-| 横断設計⑦ Security / Identity / Authorization | 部分決定（統合草案。具体仕様は未確認） |
-| 横断設計⑧ Privacy / Data Governance | 部分決定（決定台帳は別資料。項目別詳細に未決事項あり） |
+| 横断設計⑦ Security / Identity / Authorization | 決定済み（Phase 2最小契約を統合。実装Gateは別管理） |
+| 横断設計⑧ Privacy / Data Governance | 決定済み（Permission語彙・保存先・Default Denyを統合。未分類Payloadは送信不可。実装Gateは別管理） |
 
 **注意：この資料は上記の決定事項を保存するためのものであり、Project Alice全体のPhase 2設計完了を意味するものではない。**
 
@@ -1427,6 +1462,8 @@ Canonical JSON方式を採用する。
 ---
 
 # 9. 外部監査保全サービス
+
+**Phase 2適用範囲：** Auditの永続化、Transactional Outbox、承認済みIntegrity検証、配送状態管理、Retry / Hold、重大な異常の検知・記録はPhase 2に残す。外部監査保全サービスとの自動連携、別マシンへの自動複製、高度な外部保全運用は後続Phaseへ移す。本節の既存要件は後続Phase向け設計資産として保持する。Audit Hash V1は実装状況と設計承認状態を分離し、未承認なら承認済み扱いしない。
 
 ## 9.1 基本方針
 
@@ -1966,6 +2003,8 @@ Audit保存済みであっても外部保全が完了していないイベント
 
 ## R-11 Audit Monitoring
 
+**Phase 2適用範囲：** 高度なMetric収集、統計的異常検知、Dashboard、詳細な監視設定管理は後続Phaseへ移す。基本のAudit完全性、重大な異常の安全停止、未解決状態の保持およびR-13の必須通知はPhase 2で維持する。
+
 - Outbox/Audit整合性、DynamoDBエラー率・Throttling・Latency・リソースを監視する。
 - 1分ごとにメトリクスを収集し、重要イベントは即時検知する。
 - メトリクス履歴はDynamoDBに90日保持する。
@@ -1984,6 +2023,8 @@ Audit保存済みであっても外部保全が完了していないイベント
 - 失敗したメトリクス保存は最大5回Retryし、未保存データを保持する。
 
 ## R-12 Operation Cleanup
+
+**Phase 2適用範囲：** Cleanup対象はPhase 2で実装するOperation、History、Binding、Memory、Relation、Preference、KW_V1関連データに限定する。未解決Operation / Recovery / Hold / Restore依存を削除しない条件、Fencing、再開、削除後検証は維持する。Phase 2に存在しない将来Data TypeのCleanupは後続Phaseで追加する。
 
 - DynamoDB TTLと定期Cleanupを併用する。
 - 終端状態・完了日時・整合性を確認して削除する。
@@ -2005,6 +2046,8 @@ Audit保存済みであっても外部保全が完了していないイベント
 
 ## R-13 Recovery Notification
 
+**Phase 2適用範囲：必須。** Notification Outbox / WorkerはBackend内で実行する。通知対象、Severity、Recipient別送信状態、Recovery ID + Event IDによる重複排除、最大5回Retry、未送信・未解決状態の保持、Pending / Stale検査、Transactional Outbox、Claim / Lease / Fencing、Streams / Polling等の既存要件を維持する。通知チャネルの具体方式は別途設計する。R-14の独立Workerプロセス・Runtime化・高度Resource Isolationは後続Phase。
+
 - 通知対象を内容・Severityで決める。
 - 通常の自動Recoveryは管理者向け、ユーザー操作・DISABLEDはユーザーにも通知する。
 - 軽微な内部修復はログのみ。
@@ -2023,6 +2066,8 @@ Audit保存済みであっても外部保全が完了していないイベント
 - Pending・Stale状態を定期検査し、宛先との不整合を検出する。
 
 ## R-14 Runtime Isolation
+
+**Phase 2適用範囲：** Backendとは別プロセスの独立Runtime、個別Resource上限、独立Lifecycle等は後続Phaseへ移す。Phase 2でもBackend内Workerの永続状態、Lease/Fencing、Checkpoint、Backend再起動後の照合・安全な再開はR-01/R-05に従って必須とする。
 
 - WorkerはBackendと別プロセスにする。
 - Worker種別ごとに独立停止・再起動できる。
@@ -2084,7 +2129,7 @@ Audit保存済みであっても外部保全が完了していないイベント
 
 ## R-17 Backup / Restore
 
-**Phase 2適用範囲：** 手動による暗号化Memory Backupと手動によるMemory Restoreのみ。自動Backup、Cloud Sync、マルチデバイス同期、Conversation History BackupはPhase 2対象外。日次・月次の自動実行、Retention世代運用、定期検証は後続Phaseの自動Backup運用要件とする。
+**Phase 2適用範囲：** 手動による暗号化Memory Backupと手動によるMemory Restoreのみ。Archiveはローカル保存し、ユーザーが外部保管する。自動Backup、Cloud Backup、NASへの自動二重保存、Cloud Sync、マルチデバイス同期、Conversation History BackupはPhase 2対象外として後続Phaseへ移す。日次・月次の自動実行、Retention世代運用、定期検証は後続Phaseの自動Backup運用要件とする。手動操作に必要な暗号化、Archive検証、Restore前後の整合性・権限制御・失敗時保護はPhase 2で維持する。
 
 - 対象：Memory・Relation・Preference・KW_V1 Index・Index Spec Version。
 - 日次30世代、月次12世代。
@@ -2153,6 +2198,8 @@ Audit保存済みであっても外部保全が完了していないイベント
 
 ## R-19 Recovery Conversation
 
+**Phase 2適用範囲：** Recovery専用の一時会話領域、Conversation Merge、専用UI等は後続Phaseへ移す。通常Conversation継続とRecovery中のMemory安全停止・再要求案内など、R-04/R-05で定める基礎動作はPhase 2で維持する。Conversation History BackupはPhase 2対象外。
+
 - Recovery中も会話は継続する。
 - Recovery状態をUIに表示する。
 - Memory関連要求は記録し、Recovery完了後に再依頼を案内する。
@@ -2197,6 +2244,17 @@ Audit保存済みであっても外部保全が完了していないイベント
 - Error Stormは集約・重複抑制し、重要記録を保護する。
 - Error傾向分析・閾値検知はR-11 Monitoringと連携する。
 - 通常Errorは90日、重大Errorは長期保持。未解決・調査中は解決まで保持する。
+
+Phase 2 Human Identity / Privacy Errorは既存RFC 9457 Responseと中央Registryを使い、Device Credential Errorと区別する。
+
+| Error Code | HTTP | 条件 | Severity | Retryable | Client Action |
+|---|---:|---|---|---:|---|
+| `SECURITY_AUTHENTICATION_4010` | 401 | Human Session欠落・不正・失効・期限切れ | WARNING | false | `REAUTHENTICATE` |
+| `SECURITY_AUTHORIZATION_4030` | 403 | OWNER ActionまたはUSER Scope不許可 | WARNING | false | `NONE` |
+| `PRIVACY_PERMISSION_4030` | 403 | Permission absent / DENIED / REVOKED | WARNING | false | `REVIEW_PRIVACY_PERMISSION` |
+| `SECURITY_AUTHORITY_5030` | 503 | Session / Permission authorityを検証不能 | ERROR | true | `RETRY_LATER` |
+
+Responseは内部理由・他User Resourceの存在を開示しない。`SECURITY_AUTHORITY_5030`では外部送信を実行しない。これらのError Codeは`docs/integrated/api-design.md` §38.16のStatus / Retryabilityと一致させる。
 
 ---
 
@@ -2336,6 +2394,8 @@ Audit保存済みであっても外部保全が完了していないイベント
 
 # 6. 横断設計⑤ Backup / Restore Model
 
+**Phase 2適用範囲：** 手動暗号化Memory Backup / Restoreのみ。Archiveはローカル保存し、ユーザーが外部保管する。自動Backup、Cloud Backup、NASへの自動二重保存、複数端末同期、Conversation History Backupは後続Phaseへ移す。手動Archiveの暗号化・検証、Restore安全性および権限制御は維持する。ユーザーが利用する外部保管先の具体仕様は関連API契約に従い、独断で固定しない。
+
 ## Q1〜Q10：Snapshot / Differential
 
 1. 短時間の書き込み境界＋Change Historyを採用する。Snapshot基準Version/Sequenceを記録し、その後の変更をChange Logで補完する。
@@ -2391,6 +2451,8 @@ Audit保存済みであっても外部保全が完了していないイベント
 ---
 
 # 7. 横断設計⑥ Data Lifecycle / Retention Model
+
+**Phase 2適用範囲：** Cleanup / Retentionの実装対象はPhase 2で扱うデータ種別に限定する。横断設計の保護条件、依存関係の検証、未解決状態の保持、Fencing、再開・検証要件は維持し、将来PhaseのData Typeは対象へ先行追加しない。
 
 ## Q1〜Q10：Deletion Dependency
 
@@ -2477,7 +2539,7 @@ Audit保存済みであっても外部保全が完了していないイベント
 | 横断設計④ Audit Event Association Model | 決定済み |
 | 横断設計⑤ Backup / Restore Model | 決定済み（Phase 2適用範囲は手動暗号化Backup / Restore） |
 | 横断設計⑥ Data Lifecycle / Retention Model | 決定済み |
-| 横断設計⑦ Security / Identity / Authorization | 部分決定（統合草案。具体仕様は未確認） |
-| 横断設計⑧ Privacy / Data Governance | 部分決定（Q1〜Q23の決定台帳は別資料。詳細未決事項あり） |
+| 横断設計⑦ Security / Identity / Authorization | 決定済み（G-01-B Phase 2設計契約を統合。実装Gateは別管理） |
+| 横断設計⑧ Privacy / Data Governance | 決定済み（Permission語彙・保存先・Default Denyを統合。未分類Payloadは送信不可。実装Gateは別管理） |
 
 本一覧は決定状態の要約であり、部分決定・未決事項を確定扱いしない。横断設計⑦・⑧の正本および詳細は関連資料を参照する。

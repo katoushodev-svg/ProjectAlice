@@ -1450,6 +1450,41 @@ Decision
 5. Reference Identityは`(keyVersion, relationReviewId)`とし、Reference状態・Version Count・Relation Global Active Countは条件付きTransactionで一緒に遷移する。Ciphertext Cleanup確認とReviewの未解放条件が同じRelease Transactionに参加できない間、Reference削除・Active Count減算を単独成功させない。
 6. Reviewの固定30分期限、Active最大20件、およびSection 45 TXLのAction / Byte上限を維持する。設計書Section 42.12をPhysical SchemaのSource of Truthとする。
 
+---
+
+ADR-022 Single-User Device Credential Authentication and Passkey Removal
+
+Status
+
+Accepted
+
+Context
+
+Phase 2 Security Design had approved Passkey-based human authentication, Passkey Credential and Challenge records, Recovery Codes, and Sessions bound to a Passkey Credential. Project Alice is a personal application for one fixed OWNER. Apple Passkey / WebAuthn, OAuth identity providers, and separate human authentication are not adopted. The repository already defines Allowed Device Credential issuance, rotation, revocation, TLS, device metadata, and server-side digest verification, together with a revocable Human Session contract.
+
+Decision
+
+1. Project Alice has exactly one fixed OWNER and one configured immutable User ID. It does not provide user registration, user switching, multiple OWNERs, tenants, or future multi-user infrastructure.
+2. A valid Allowed Device Credential is the permitted-device proof and the basis for issuing a Human Session. Backend validates the credential, derives its Device ID, selects the configured fixed OWNER User ID, and never trusts a client-supplied User ID.
+3. Preserve the existing Allowed Device Credential contract: minimum 256-bit opaque bearer token, dedicated-key HMAC-SHA-256 digest, no raw-token persistence, constant-time comparison, TLS, per-device Issue / Rotate / Revoke, maximum 20 active devices, no Device ID reuse, and no reactivation of revoked credentials.
+4. Preserve the existing Human Session contract: 256-bit opaque token returned once, SHA-256 digest only at rest, fixed 12-hour lifetime, maximum five active Sessions, no Refresh Token, no sliding renewal, Session Slot transaction, and server-side revocation.
+5. Associate each Human Session with the issuing Allowed Device Credential's Device ID and Credential Version. On each Session-authenticated request, validate the Session status / expiry and confirm the associated Device Credential remains active at that version. Revoke or Rotate makes its associated Sessions unusable on subsequent requests; already authenticated in-flight requests are not rolled back.
+6. Perform initial and subsequent device registration, credential issuance, rotation, revocation, and all-device recovery through existing Mac mini Local Administration. Existing registered devices do not approve new devices. Do not add a public pairing API or new registration protocol.
+7. Do not use Passkey, WebAuthn, RP ID, Origin verification, Passkey Challenge, Recovery Code, Passkey registration / deletion / recovery APIs, or Passkey-only recovery context. Do not add Firebase Authentication, Firebase Hosting / AASA, or Associated Domains for this authentication model. Preserve any existing Firebase resources without using, deploying, or deleting them. A future Passkey adoption requires a new ADR.
+8. Tailscale remains network access control only and does not replace Device Credential, Session validation, Authorization, or Privacy Permission.
+9. Preserve existing User ID, OWNER / USER Scope, Default Deny, Authorization / Privacy Permission separation, Audit Outbox atomicity, and Memory / Backup exclusion of Device Credentials and Sessions.
+
+Consequences
+
+Phase 2 Session issuance consumes the existing validated Device Credential identity and binds the resulting Session to its Device ID and Credential Version. Passkey Credential, Challenge, and Recovery Code records and ceremonies are removed from the active design. The existing Security / Privacy table continues to own Sessions, Permission, and Dispatch; Allowed Device Credential remains in its existing table and schema. Existing Local Administration supports initial/additional device management and Mac mini recovery, but no in-app device approval flow exists or is added. Update the Phase 2 Security, API, Database, implementation-plan, and status documents consistently before implementing the authentication flow.
+
+Related Documents
+
+- `security-design.md` §31.1, §31.13, §31.15–31.19
+- `api-design.md` Phase 2 Authentication Boundary
+- `integrated/api-design.md` §38.14–38.16, §41.4
+- `integrated/database-design.md` §38.5, §49.9
+
 Consequences
 
 開発・本番のSecret Providerが接続されるまでは暗号化機能をSpringへ有効化しない。Key Control／Referenceの永続化はReview Metadata、Active DirectoryおよびIdempotency Bindingと同一Transactionを構成できる範囲でのみ公開する。既存JCE AES-GCM実装はNonce Providerを必須化し、DynamoDB ControlのAtomic Counterへ接続する。

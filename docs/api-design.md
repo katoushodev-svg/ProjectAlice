@@ -147,11 +147,13 @@ RequestへOptional Fieldを追加する場合、追加Fieldを受理するBacken
 
 ## 7. API Endpoint Summary
 
-| Method | Endpoint | Use Case | Success Response |
-|---|---|---|---|
-| `GET` | `/api/v1/conversation` | `GetConversationUseCase` | `200 application/json` |
-| `GET` | `/api/v1/conversation/messages` | `GetConversationMessagesUseCase` | `200 application/json` |
-| `POST` | `/api/v1/conversation/messages` | `SendMessageUseCase` | `200 text/event-stream` |
+| Method | Endpoint | Use Case | Success Response | Authentication |
+|---|---|---|---|---|
+| `GET` | `/api/v1/conversation` | `GetConversationUseCase` | `200 application/json` | Phase 1: Loopback unauthenticated; Phase 2 USER-scoped use: Human Session |
+| `GET` | `/api/v1/conversation/messages` | `GetConversationMessagesUseCase` | `200 application/json` | Phase 1: Loopback unauthenticated; Phase 2 USER-scoped use: Human Session |
+| `POST` | `/api/v1/conversation/messages` | `SendMessageUseCase` | `200 text/event-stream` | Phase 1: Loopback unauthenticated; Phase 2 USER-scoped use: Human Session |
+| `POST` | `/api/v1/security/sessions` | Issue fixed-OWNER Human Session | `200 application/json` | `Authorization: Bearer <Device Credential>` |
+| `DELETE` | `/api/v1/security/sessions/current` | Revoke current Human Session | `204 No Content` | `X-Alice-Human-Session: Bearer <Session Token>` |
 
 Phase 1では`201 Created`および`204 No Content`を正常系Contractとして使用しない。
 
@@ -189,6 +191,17 @@ Authorization: none
 ```
 
 BackendをPublic Internetへ公開してはならない。
+
+Phase 1の上記境界はPhase 1操作に限る。Phase 2のUSER-scoped操作はBackendが検証したHuman Sessionを必須とし、Sessionから固定OWNERのUser IDを導出する。通常のSession認証とSession失効にはHuman Sessionのみを要求する。BackendはSessionに紐付くDevice IDとCredential Versionを内部照合し、Device CredentialのRevoke / Rotate後はSessionを拒否する。Session発行時のみ既存Allowed Device Credentialを必須検証し、そのDevice IDとCredential VersionをSessionへ関連付ける。Client指定User IDは認証根拠にしない。Phase 1の未認証APIをPhase 2操作のFallbackとして使用しない。別途の人間認証は行わない。API Endpoint SummaryにはAPI単位で認証要件を明記する。既存Phase 1操作の認証要件は変更しない。
+
+#### Phase 2 Session API Contract
+
+| Endpoint | Request | Success | Authentication |
+|---|---|---|---|
+| `POST /api/v1/security/sessions` | Empty body; `Authorization: Bearer <Device Credential>` | `200 application/json`; `{ "sessionId", "token", "expiresAt" }`; `Cache-Control: no-store`, `X-Request-Id` | Device Credential only; fixed OWNER is selected by Backend |
+| `DELETE /api/v1/security/sessions/current` | `X-Alice-Human-Session: Bearer <Session Token>` | `204 No Content`; `Cache-Control: no-store`, `X-Request-Id` | Human Session only |
+
+Session Token is returned once at issuance. Missing or invalid Device Credential returns RFC 9457 `401 DEVICE_AUTHENTICATION_REQUIRED`; missing, invalid, revoked, or expired Session returns RFC 9457 `401 SECURITY_AUTHENTICATION_4010`; unavailable security authority returns RFC 9457 `503 SECURITY_AUTHORITY_5030`. Session-authenticated endpoints reject a Session whose bound Device Credential is no longer active at the recorded version. Device Token and Session Token are not included in logs or error responses.
 
 ### 8.4 Content Types
 

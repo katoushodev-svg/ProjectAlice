@@ -1576,7 +1576,7 @@ Phase 1の共通RuleをMemory APIにも適用する。
 Phase 2はSingle-user Local Developmentを維持し、Section 41のNetwork Security Profileを適用する。
 
 - Defaultの`LOOPBACK_ONLY`は`127.0.0.1`へ限定し、Authenticationを要求しない。
-- 実機iPhoneまたは別Machine上のDesktop Clientから接続する`PRIVATE_LAN_SECURE`では、公開する全`/api/v1/**`へTLSとAllowed Device Authenticationを必須とする。
+- 実機iPhoneまたは別Machine上のDesktop Clientから接続する`PRIVATE_LAN_SECURE`では、公開する全`/api/v1/**`へTLSを必須とする。Application AuthenticationはEndpoint単位で適用し、Phase 2 USER-scoped APIはHuman Session、Session発行APIはAllowed Device Credentialを要求する。
 - CredentialはiOS / macOS Keychain、Windows Credential Manager等、各PlatformのSecure Storageへ保存する。
 - Private LANで安全な構成を成立させられない場合、AuthenticationなしへFallbackせず起動または接続を拒否する。
 
@@ -2255,6 +2255,7 @@ POST /api/v1/memories
 Content-Type: application/json
 Accept: application/json
 Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
+X-Alice-Human-Session: <session-token>
 ```
 
 ```json
@@ -3707,7 +3708,9 @@ Infrastructure Timeout後も結果を確定できない個別削除はSection 38
 | Relation Review Get | `VALIDATION_ERROR`、`INVALID_CURSOR`、`MEMORY_RELATION_REVIEW_NOT_FOUND`、`MEMORY_RELATION_REVIEW_EXPIRED`、`SERVICE_UNAVAILABLE` |
 | Relation Review Resolve | `VALIDATION_ERROR`、`PRECONDITION_REQUIRED`、`PRECONDITION_FAILED`、Relation Review-specific Codes、Idempotency Codes、`SERVICE_UNAVAILABLE` |
 
-Protocol共通Errorとして`MALFORMED_REQUEST`、`PAYLOAD_TOO_LARGE`、`UNSUPPORTED_MEDIA_TYPE`、`NOT_ACCEPTABLE`および`INTERNAL_ERROR`を全Endpointへ適用する。`PRIVATE_LAN_SECURE`では、全Endpointへ`SECURE_TRANSPORT_REQUIRED`と`DEVICE_AUTHENTICATION_REQUIRED`も共通適用する。
+Protocol共通Errorとして`MALFORMED_REQUEST`、`PAYLOAD_TOO_LARGE`、`UNSUPPORTED_MEDIA_TYPE`、`NOT_ACCEPTABLE`および`INTERNAL_ERROR`を全Endpointへ適用する。`PRIVATE_LAN_SECURE`では、全Endpointへ`SECURE_TRANSPORT_REQUIRED`を適用する。`DEVICE_AUTHENTICATION_REQUIRED`はAllowed Device Credentialを要求するEndpoint（Session発行など）に適用する。
+
+Phase 1 endpoint behavior remains unchanged. A Phase 2 USER-scoped operation requires a valid Backend-verified Human Session on every Network Profile; the Backend derives the configured fixed OWNER User ID from that Session, with no unauthenticated fallback. Session issuance itself requires successful validation of an existing Allowed Device Credential; Backend derives the Device ID and Credential Version from that validated credential, selects the fixed OWNER User ID, and associates the issued Session with that Device ID and version. Client-supplied User ID is never an authority source. Regular Session-authenticated APIs and Session revocation require only the Human Session from the client. Backend internally verifies that the Session's bound Device Credential remains active at the recorded version. Device Credential authentication and Session validation remain distinct checks; no separate human authentication is performed. Each endpoint/API operation must declare its applicable Phase 1, Device Credential, or Human Session requirement. Authentication occurs before Body parsing and use-case execution. Device Credential Issue / Rotate / Revoke remain Mac mini Local Administration operations; there is no public pairing or existing-device approval API.
 
 ### 38.15 Sensitive Data and Error Logging
 
@@ -3733,6 +3736,17 @@ Server Logには`requestId`、Public `code`、HTTP Status、Endpoint Template、
 | `403` | `SECURE_TRANSPORT_REQUIRED` | Application Boundaryで不安全なTransport / Profileを検出 | false | `NONE` |
 
 `DEVICE_AUTHENTICATION_REQUIRED`には`WWW-Authenticate: Bearer realm="alice-local"`を付与する。認証失敗理由を外部で区別せず、同じStatus、Codeおよび安全なDetailへMappingする。TLS HandshakeまたはListener Boundaryで拒否した接続はHTTP Problemを返せない場合がある。
+
+#### Phase 2 Human Identity and Privacy Problems
+
+| HTTP | Code | Condition | Retryable | Recovery Action |
+|---:|---|---|---:|---|
+| `401` | `SECURITY_AUTHENTICATION_4010` | Human Session欠落・不正・失効・期限切れ | false | `REAUTHENTICATE` |
+| `403` | `SECURITY_AUTHORIZATION_4030` | Authenticated OWNERのAction / USER Scope不許可 | false | `NONE` |
+| `403` | `PRIVACY_PERMISSION_4030` | Permission absent / DENIED / REVOKED | false | `REVIEW_PRIVACY_PERMISSION` |
+| `503` | `SECURITY_AUTHORITY_5030` | Session / Permission authorityを検証不能 | true | `RETRY_LATER` |
+
+Human SessionとPrivacyの問題はRFC 9457 Problem Detailsの既存`code` fieldで返し、内部理由や別User Resourceの存在を開示しない。これらのCodeはR-20 Error Registryにも同じStatus、Severity、Retryable、Client Message Keyを登録する。Device Credentialの`DEVICE_AUTHENTICATION_REQUIRED`と`SECURE_TRANSPORT_REQUIRED`はHuman Identityに流用しない。`SECURITY_AUTHORITY_5030`時は外部送信を行わない。
 
 ### 38.17 Accepted Decisions
 
@@ -4040,7 +4054,11 @@ API2-123〜API2-138は承認済みである。次の順序で詳細化する。
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/v1/memory-backups/export` | 現在MemoryとPreferencesを暗号化ArchiveとしてDownloadする |
+| `POST` | `/api/v1/memory-backups/export` | Export Operationを冪等受付する |
+| `GET` | `/api/v1/operations/{operationId}` | Operation状態とExportのDownload可否を取得する |
+| `POST` | `/api/v1/operations/{operationId}/download-sessions` | Archive生成済みOperationに単回Download Sessionを発行する |
+| `GET` | `/api/v1/operations/{operationId}/download-sessions/{downloadSessionId}/archive` | 暗号化Archiveを転送する |
+| `POST` | `/api/v1/operations/{operationId}/download-sessions/{downloadSessionId}/completion` | Flutter側の保存完了を通知する |
 | `POST` | `/api/v1/memory-restore-plans` | ArchiveをUpload・検証し、Restore Planを作成する |
 | `GET` | `/api/v1/memory-restore-plans/{restorePlanId}` | Plan SummaryとAction Pageを取得する |
 | `PATCH` | `/api/v1/memory-restore-plans/{restorePlanId}` | Review Action、再導入確認、Preferences Choiceを更新する |
@@ -4069,19 +4087,20 @@ Passphraseを含むExport / Inspect Requestは次の接続だけで受理する�
 |---|---|
 | Backendと同一HostのLoopback | Phase 2 Local Development BoundaryとしてHTTPを許可可能 |
 | iOS SimulatorのLoopback相当接続 | 承認済みLocal構成に限り許可 |
-| Private LAN上の実機iPhone | 許可端末AuthenticationとTLSを必須とする |
+| Private LAN上の実機iPhone | Human Session認証とTLSを必須とする。Sessionに紐づくDevice Credential状態はBackendが内部検証する |
 | 認証なしLAN、Public Internet、平文Remote HTTP | 拒否 |
 
 Remote Requestの判定にClient入力の`Host`、`X-Forwarded-For`または任意Headerだけを信用しない。Security Designで定義したTrusted Proxy / Connection Contextを使用する。
 
-安全なTransport / Authentication要件を満たさない場合は`403 SECURE_TRANSPORT_REQUIRED`、`retryable = false`、`recoveryAction = NONE`とする。Passphraseを受理・解析する前に拒否する。
+安全なTransport / Authentication要件を満たさない場合は`403 SECURE_TRANSPORT_REQUIRED`、`retryable = false`、`recoveryAction = NONE`とする。Human Sessionを唯一のRequest認証Headerとし、Device Credentialの追加提示を要求しない。Passphraseを受理・解析する前に拒否する。
 
 ### 40.4 Export Request
 
 ```http
 POST /api/v1/memory-backups/export
 Content-Type: application/json
-Accept: application/vnd.project-alice.memory-backup
+Accept: application/json
+Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 ```
 
 ```json
@@ -4098,37 +4117,75 @@ FlutterはUserへPassphraseを2回入力させ、完全一致を確認してか�
 
 Request Body上限は4 KiBとする。Unknown Field、`null`、数値、Arrayおよび空Objectを`400 VALIDATION_ERROR`とする。PassphraseをTrim、NormalizeまたはCase変換しない。
 
-### 40.5 Export Success Response
-
-Export成功時は`200 OK`で完成済みArchive Byte列を返す。
+Human Session認証を必須とし、User IDはSessionから解決する。受付成功は`202 Accepted`とし、Generic Operation Bindingを冪等性の正本とする。同一User / Key / Requestは同じOperationへ収束し、同一Keyの異なるRequestまたはOperation Typeは`409 IDEMPOTENCY_KEY_CONFLICT`とする。新規受付ではOperation、Generic Operation Binding、Crypto SlotおよびSnapshot / Export Reservationを一つの受付Transactionで原子的に確定する。Crypto Slot競合時はTransaction全体を取り消し、OperationやBindingを残さず`409 BACKUP_OPERATION_IN_PROGRESS`を返す。受付前に同一KeyのBindingを照合し、同一Requestなら既存OperationへのReplayを優先する。Export Reservationは同じOperation IDを参照し、別Operationを生成しない。Responseは`operationId`, `operationType`, `status`, `replayed`を含み、`Location`はOperation状態URIを指す。初期内部状態`PENDING`はAPIでも`PENDING`とし、内部`PROCESSING`はAPI上`RUNNING`と表示する。
 
 ```http
-HTTP/1.1 200 OK
-Content-Type: application/vnd.project-alice.memory-backup
-Content-Disposition: attachment; filename="alice-memory-backup-20260829-210000JST.alice-memory-backup"
+HTTP/1.1 202 Accepted
+Location: /api/v1/operations/op-opaque-id
 Cache-Control: no-store
-X-Request-Id: 9af98b1e-5aa8-4d67-bf53-f657ddfe3dcb
 ```
 
-FilenameはBackendがJST時刻からASCIIで生成し、User入力、Memory内容、Device名またはArchive IDを含めない。同名Fileの上書き可否はFlutter / OS File PickerがUserへ確認する。
+```json
+{"operationId":"op-opaque-id","operationType":"MEMORY_EXPORT","status":"PENDING","replayed":false}
+```
 
-Backendは完全なArchive、AEAD Tagおよび最終Sizeを確定してからResponseをCommitする。Partial Archive、認証未完了Archiveまたは上限超過Archiveを`200`でStreamし始めない。
+### 40.5 Operation Status and Download Session
 
-Archive Response上限は256 MiBとする。`Content-Length`を設定できる完成済みFileとして返し、FlutterはHeaderと実受信Byte数の両方を検証する。Network切断時に途中Fileを正常Backupとして保存しない。
+`GET /api/v1/operations/{operationId}`は`X-Alice-Human-Session`による所有者認証を要求し、`PENDING` / `RUNNING` / 終端状態を返す。API Statusは内部`PROCESSING`を`RUNNING`へ写像する。Archive Seal完了後は内部状態を`PROCESSING`のまま維持し、Responseに`downloadAvailable: true`を含める。
+
+```json
+{"operationId":"op-opaque-id","operationType":"MEMORY_EXPORT","status":"RUNNING","downloadAvailable":true}
+```
+
+Archive取得前に次を呼ぶ。
+
+```http
+POST /api/v1/operations/{operationId}/download-sessions
+X-Alice-Human-Session: <session-token>
+Content-Type: application/json
+```
+
+成功時は`201 Created`で`downloadSessionId`, `archiveUri`, `expiresAt`を返す。SessionはOperation、Session由来User ID、Device IDおよびCredential Versionに束縛し、別Operation・User・Deviceから流用できない。毎回Human Sessionを認証する。Snapshot Metadataの既存固定15分期限をExport全体の上限期限として共用し、Sessionの`expiresAt`は当該Snapshot期限とする。転送開始前にSessionが失効し、Snapshotが有効な場合に限り再発行できる。15分が実際のダウンロード所要時間に十分かは未検証である。
+
+```json
+{"downloadSessionId":"opaque-session-id","archiveUri":"/api/v1/operations/op-opaque-id/download-sessions/opaque-session-id/archive","expiresAt":"<snapshot expiresAt UTC>"}
+```
+
+### 40.6 Archive Transfer and Completion Notification
+
+Archive URIへの`GET`はSession発行済みかつ未使用のSessionだけを受理し、`X-Alice-Human-Session`を要求する。Responseは`application/vnd.project-alice.memory-backup`、`Content-Disposition`、`Cache-Control: no-store`および完成Archiveの`Content-Length`を返す。Range／再開要求は禁止する。Backendはレスポンス書込み正常終了を転送成功として永続化し、切断・書込み失敗は転送失敗として扱う。Flutterは受信サイズを検証し、保存先への書込み・close成功後に次の通知を行う。
+
+```http
+POST /api/v1/operations/{operationId}/download-sessions/{downloadSessionId}/completion
+X-Alice-Human-Session: <session-token>
+Content-Type: application/json
+```
+
+```json
+{ "completed": true, "receivedBytes": 12345 }
+```
+
+同一Sessionに対する同一完了通知は冪等に受理する。`receivedBytes`が封印済みArchive Sizeと一致しない通知、異なる完了内容、未発行・失効・別OperationのSession、または転送失敗後の通知は拒否する。通知と転送の到着順は問わず別々に記録する。双方の成功をOperation／SessionのVersionとLock所有権条件付きで確認した時点でOperationを`SUCCESS`にする。転送失敗・中断・Snapshot期限切れ、または期限内に完了通知がない場合は`FAILED`にする。Operation終端化はArchive削除・DEK破棄を待たず、Cleanup状態は独立して管理する。同じSessionの転送開始後の再発行・再開は禁止する。エラーは`application/problem+json`とし、既存RFC 9457形式を用いる。`BACKUP_DOWNLOAD_NOT_AVAILABLE`、`BACKUP_DOWNLOAD_SESSION_EXPIRED`、`BACKUP_DOWNLOAD_ALREADY_USED`および`BACKUP_DOWNLOAD_COMPLETION_CONFLICT`を本APIのError Registryへ追加する。
+
+完了通知受付は、Operation結果が未確定なら`202 Accepted`で現在の状態を返し、終端化済みなら`200 OK`で現在のOperation状態を返す。Cleanupが継続中でもOperationのダウンロード結果が確定していれば、その終端状態を返す。Result Unknown時に成功Responseで誤認させず、Operation状態取得で照合させる。
+
+完了通知が転送成功より先に届いた場合は通知だけを記録し、Operationは`PROCESSING`（API上`RUNNING`）のままにする。双方の成功後はCleanup完了を待たずOperationを`SUCCESS`にする。転送中断またはSnapshot期限切れは`FAILED`にし、新しいOperationで再実行する。期限内に通知がない場合も`FAILED`とし、Cleanupは独立して再試行する。
+
+Archive Response上限は256 MiBとする。FlutterはHeaderと実受信Byte数を検証する。FilenameはBackendがJST時刻からASCIIで生成し、User入力、Memory内容、Device名またはArchive IDを含めない。上書き可否はFlutter／OS File Pickerが確認する。
 
 復号前のStrict JSON Payloadは255 MiB（267,386,880 Byte）を上限とする。BackendはPayload生成時と完成Archive生成時の両方でSizeを検証し、Envelopeを含む完成Fileが256 MiBを超える場合も`413 BACKUP_ARCHIVE_TOO_LARGE`とする。
 
-### 40.6 Export Replay and Concurrency
+### 40.7 Export Replay and Concurrency
 
-ExportはMemory Mutationではないため`Idempotency-Key`を要求しない。同じRequestの再実行は、新しいSalt、Nonce、Archive IDおよびExport時刻を持つ別Archiveを生成する。Byte列が異なっても、同じSource Snapshotなら論理内容は同等になり得る。
+Idempotency-KeyのReplayは同じOperationへ収束する。中断・終端済みOperationのArchive再取得やSession再利用は許可せず、新しいExportには新しいIdempotency-Keyを使用する。新規OperationのArchiveは新しいSalt、Nonce、Archive IDおよびExport時刻を持つ。
 
-Network切断後に同じPassphraseで再Exportしてよいが、切断したPartial Fileを追記・再利用しない。
+Network切断後に同一Operationで再開しない。Flutterが新規Exportを明示する場合のみ新Keyで再受付する。
 
-Argon2id処理と大規模Snapshot生成の同時負荷を制限するため、Single UserにつきExport / InspectのKDFを同時1件までとする。別KDF処理中は`409 BACKUP_OPERATION_IN_PROGRESS`、`Retry-After`、`retryable = true`、`recoveryAction = RETRY_LATER`を返す。通常ConversationとMemory Readを不必要に停止しない。
+Argon2id処理と大規模Snapshot生成の同時負荷を制限するため、Single UserにつきExport / InspectのKDFを同時1件までとする。新規受付TransactionのCrypto Slot条件が競合した場合は`409 BACKUP_OPERATION_IN_PROGRESS`、`Retry-After`、`retryable = true`、`recoveryAction = RETRY_LATER`を返す。既存Bindingがある場合はCrypto Slot判定より先に同一RequestのReplayまたは異なるRequestの409を確定する。通常ConversationとMemory Readを不必要に停止しない。
 
-ExportはMutation Fence不存在、Backup Crypto Slot、Export OperationおよびSnapshot `BUILDING`を一つのReservation Transactionで取得する。Crypto Slot競合時はSnapshot PageやTemporary Archiveを作成しない。KDF / AEADまたはArtifact Cleanupが未完了の間はSlotを`CLEANUP_PENDING`として保持し、期限切れだけで新Exportへ明け渡さない。
+新規Export受付ではMutation Fence不存在、Backup Crypto Slot、Operation、Generic Operation BindingおよびSnapshot / Export Reservationを一つのTransactionで取得する。Crypto Slot競合時はSnapshot PageやTemporary Archiveを作成せず、Operation / Bindingも残さない。KDF / AEADまたはArtifact Cleanupが未完了の間はSlotを`CLEANUP_PENDING`として保持し、期限切れだけで新Exportへ明け渡さない。
 
-### 40.7 Export Failure Mapping
+### 40.7.1 Export Failure Mapping
 
 | HTTP | Code | Condition | Recovery Action |
 |---:|---|---|---|
@@ -4139,6 +4196,13 @@ ExportはMutation Fence不存在、Backup Crypto Slot、Export Operationおよ�
 | `413` | `BACKUP_ARCHIVE_TOO_LARGE` | Valid DataがArchive上限を超える | `NONE` |
 | `422` | `BACKUP_EXPORT_BLOCKED` | Invalid / Prohibited Memoryが存在 | `USER_REVIEW` |
 | `503` | `SERVICE_UNAVAILABLE` | 必須Repository / Protection Capability利用不能 | `RETRY_LATER` |
+| `409` | `IDEMPOTENCY_KEY_CONFLICT` | 同じKeyが異なるRequestまたはOperation Typeに使われた | `CORRECT_REQUEST` |
+| `401` | `SECURITY_AUTHENTICATION_4010` | Human Session欠落・不正・失効 | `REAUTHENTICATE` |
+| `404` | `OPERATION_NOT_FOUND` | Operationが不存在または別User所有 | `NONE` |
+| `409` | `BACKUP_DOWNLOAD_NOT_AVAILABLE` | OperationがDownload可能状態でない | `RETRY_LATER` |
+| `409` | `BACKUP_DOWNLOAD_ALREADY_USED` | Sessionが既に転送開始・終端済み | `NONE` |
+| `409` | `BACKUP_DOWNLOAD_COMPLETION_CONFLICT` | 完了通知が保存済み転送結果・通知と矛盾 | `NONE` |
+| `410` | `BACKUP_DOWNLOAD_SESSION_EXPIRED` | Download Session期限切れ | `NONE` |
 
 `BACKUP_SOURCE_CHANGED`と`BACKUP_OPERATION_IN_PROGRESS`は`retryable = true`、その他は表のActionに従う。Blocked Responseへ対象件数を含められるが、本文、Secret種別、PassphraseまたはMemory Snapshotを含めない。
 
@@ -4533,10 +4597,10 @@ ResponseへDynamoDB Key、Argon2 Library、AES Provider、Temporary Path、Proce
 
 | ID | Decision | Status |
 |---|---|---|
-| API2-139 | Export、Restore Plan Create / Get / Patch / Executeの5 EndpointでBackup / Restoreを構成する | Accepted |
+| API2-139 | Export受付・Operation状態・Download SessionとRestore Plan Create / Get / Patch / Executeを分離したBackup / Restore Endpoint群として構成する | Accepted |
 | API2-140 | Archive v1 Media Typeを`application/vnd.project-alice.memory-backup`としBase64 JSONを禁止する | Accepted |
 | API2-141 | Export Passphraseを4 KiB以下のJSON Bodyで1値だけ受け取り、Flutter側で2回一致確認する | Accepted |
-| API2-142 | ExportへIdempotency-Keyを要求せず、Retryごとに新しいSalt / NonceのArchiveを生成する | Accepted |
+| API2-142 | ExportへIdempotency-Keyを要求せず、Retryごとに新しいSalt / NonceのArchiveを生成する | Superseded by API2-170〜175 (2026-12-08) |
 | API2-143 | InspectionをArchiveとPassphraseだけを持つStrict Multipart Requestとする | Accepted |
 | API2-144 | Remote Backup / Restoreで許可端末AuthenticationとTLSを必須とし、不安全接続をPassphrase受理前に拒否する | Accepted |
 | API2-145 | Single UserあたりExport / Inspect KDF同時実行を1件に制限する | Accepted |
@@ -4555,6 +4619,12 @@ ResponseへDynamoDB Key、Argon2 Library、AES Provider、Temporary Path、Proce
 | API2-158 | Wrong Passphraseと破損・改変Archiveを同じ`INVALID_PASSPHRASE_OR_ARCHIVE`へMappingする | Accepted |
 | API2-159 | Archive、Passphrase、Digest、Memory本文、TokenおよびTemporary PathをResponse / Logから除外する | Accepted |
 | API2-160 | Plan Metadata / Resultを最低24時間保持し、本文・Token・Ephemeral Stateを期限・Terminal時にCleanupする | Accepted |
+| API2-170 | Export受付を必須Idempotency-Key付き`202 Accepted`とし、Generic Operation Bindingを正本にする | Accepted — 2026-12-08 |
+| API2-171 | Export ReservationはBindingが指す既存Operation IDを参照し、新Operationを作成しない | Accepted — 2026-12-08 |
+| API2-172 | 内部Operation `PROCESSING`をExport API Status `RUNNING`へ写像し、Archive Seal後も維持する | Accepted — 2026-12-08 |
+| API2-173 | Download SessionはHuman Session認証の下でOperation / User / issuing Deviceへ束縛し、単回・再開不可とする | Accepted — 2026-12-08 |
+| API2-174 | Backend転送成功とFlutter完了通知の両方を永続確認した後だけExportをSUCCESSにする | Accepted — 2026-12-08 |
+| API2-175 | 中断時はFAILEDとし、終端前にTemporary Archiveと専用DEKを削除する | Accepted — 2026-12-08 |
 
 ### 40.26 Next API Design Topics
 
@@ -4605,7 +4675,7 @@ Profile変更はApplication Restartを必要とし、Request単位のHeaderやQu
 
 ### 41.3 Protected Endpoint Scope
 
-`PRIVATE_LAN_SECURE`ではMemory管理Endpointだけでなく、BackendがNetworkへ公開する全`/api/v1/**`へ同じTransport / Device Authenticationを適用する。
+`PRIVATE_LAN_SECURE`ではMemory管理Endpointだけでなく、BackendがNetworkへ公開する全`/api/v1/**`へTLS Transport Policyを適用する。Application AuthenticationはEndpoint単位で適用し、Phase 2 USER-scoped操作はHuman Session、Session発行はAllowed Device Credentialを要求する。
 
 理由は、Conversation APIが自然言語Memory操作と回答用Memory検索へ接続するためである。`/memories`だけを保護して`/conversation/messages`を未保護にすると、Personal Memoryを間接利用・変更できる経路が残る。
 
@@ -4658,7 +4728,7 @@ TLS Key、Device Token Digest Key、発行済みTokenおよびBackup Passphrase�
 
 1. Listener / TLS Handshakeと接続先Interface
 2. Request LineとHeader Size Hard Limit
-3. `Authorization` Header形式とAllowed Device照合
+3. Endpointに応じたAuthentication Header形式と検証（Session発行はDevice Credential、USER-scoped操作はHuman Session）
 4. Method、Content-Type、Accept、Path / Query / Body Validation
 5. Application Use Case
 
@@ -4752,7 +4822,7 @@ Acknowledgement変更時は以前のTokenを無効化する。条件を満たさ
 | ID | Decision | Status |
 |---|---|---|
 | API2-161 | Phase 2 Network Security ProfileをDefault `LOOPBACK_ONLY`と明示Opt-in `PRIVATE_LAN_SECURE`へ限定する | Accepted |
-| API2-162 | `PRIVATE_LAN_SECURE`で公開する全`/api/v1/**`へTLSとAllowed Device Authenticationを適用する | Accepted |
+| API2-162 | `PRIVATE_LAN_SECURE`で公開する全`/api/v1/**`へTLSを適用し、Application AuthenticationはEndpoint契約に従う | Accepted |
 | API2-163 | Allowed Device Authenticationに256 bit以上のOpaque Bearer Tokenを使用し、各PlatformのSecure Storageへ保存する | Accepted |
 | API2-164 | BackendでToken原文を保持せず、専用KeyのHMAC-SHA-256 Digestと端末Metadataだけを保持する | Accepted |
 | API2-165 | Device Token発行・Revoke・RotateをLoopback Local Administrationで行い、未認証Pairing APIを追加しない | Accepted |

@@ -5,6 +5,7 @@
 - **目的:** 現在の実装状況、未実装機能、設計上のブロッカー、今後の残作業を整理する
 - **情報源:** 2026-12-01実施のリポジトリ・設計資料・テスト調査
 - **注意:** 本資料は調査時点の作業ツリーを含む評価であり、すべての変更がGit Commitに反映されているわけではない。
+- **スコープ更新:** 2026-12-05。最終Phase 2実装範囲・優先度および確定したQ1〜Q3を追記。2026-12-06にG-01-B設計契約とGate分離を記録。実装状態表は調査時点の評価。
 
 ---
 
@@ -22,13 +23,15 @@ Phase 2では、Memoryの登録・検索・選択・回答Contextへの利用、
 - Feature State管理
 - Memory管理APIおよび管理UI
 - Relation整合性管理
-- Audit Gap検出・Monitoring・Admin Recovery
+- Audit Gap検出・基本完全性保護・Admin Recovery（高度Monitoringは後続Phase）
 - Manual Backup / Restore
 - Data Lifecycle / Cleanup
 - Security / Identity / Authorization
 - Privacy / Data Governance
-- Recovery Notification
+- Recovery Notification（Outbox / Workerを含む）
 - Phase 2 E2Eおよび要求IDとのテスト連携
+
+Recovery NotificationはPhase 2必須とする。Notification Outbox / WorkerはBackend内で実行する。チャネル等の具体的な詳細はR-13契約・設計に従う。
 
 現時点では、R-01〜R-20のいずれも、要求全体としてIMPLEMENTEDと判定できる状態ではない。
 
@@ -54,6 +57,59 @@ Phase 2では、Memoryの登録・検索・選択・回答Contextへの利用、
 | Phase 2 E2E | 未確認・未実施 |
 
 ※ 個々のクラスやテストが存在することと、要求全体の完了は区別する。
+
+### 1.3 最終スコープ優先度（2026-12-05）
+
+以下はPhase 2で完成させる範囲と後続Phaseの分類である。P1も「Phase 2最小実装」としてPhase 2完成Gateに含める。安全性を支える要件をP2へ移さない。
+
+| ID | 優先度 | Phase 2範囲 / 後続Phase境界 |
+|---|---|---|
+| R-01 | P0 | Operation Lifecycle、History、Checkpoint、結果確認・再起動復旧 |
+| R-02 | P0 | 承認済みGeneric Idempotency仕様 |
+| R-03 | P0 | Lease、Owner、Fencing、競合制御 |
+| R-04 | P0 | ACTIVE / RECOVERING / DISABLEDとAPI Gate |
+| R-05 | P0 | 安全停止、Retry、再起動後Recovery、手動復旧経路 |
+| R-06 | P1 | 安全な処理境界でのCancellation |
+| R-07 | P0 | Relation Transaction、Version検証、必要な整合性確認/修復 |
+| R-08 | P0 | Strong Read、Recovery Verification、最低限Evidence |
+| R-09 | P0 | 重要EventのTransactional Outbox保存・配送 |
+| R-10 | P1 | Sequence/Outboxによる基本Gap検知と安全な保留 |
+| R-11 | P2 | 高度Metric、統計的異常検知、Dashboard。基本Audit保護はP0に残す |
+| R-12 | P1 | Phase 2対象データに限定した安全なCleanup |
+| R-13 | P0 | 既存要件どおりのRecovery Notification |
+| R-14 | P2 | 独立Runtime化は後続。Backend内WorkerのFencing/再起動復旧はP0維持 |
+| R-15 | P1 | Memory管理に必要な基本UI接続 |
+| R-16 | P0 | Preference API、回答利用Gate、Version管理 |
+| R-17 | P0 | 手動暗号化Memory Backup / Restore |
+| R-18 | P1 | 削除後の明示的再登録フロー |
+| R-19 | P2 | Recovery専用会話領域・Merge・専用UI。通常会話継続はP0要件に従う |
+| R-20 | P0 | 主要API共通Error Code/HTTP/安全なResponse |
+| 横断①〜④ | P0 | 状態・DynamoDB整合性・重要Audit・主要Event Association |
+| 横断⑤ | P0 | 手動Backup/Restoreの安全契約 |
+| 横断⑥ | P1 | Phase 2データに限定したRetention/Cleanup。未解決・依存保護を維持 |
+| 横断⑦〜⑧ | P0 | Security/AuthorizationとPrivacy Permissionの最低限 |
+
+Q1：A — ローカル保存＋ユーザーによる外部保管。Q2：A — Authentication / Authorization / Scope / Privacy Permissionの最低限をPhase 2で完成。Q3：B — Notification Outbox / WorkerまでPhase 2で実装。3判断とも確定済みであり、未決事項に戻さない。G-01-B設計契約は`security-design.md` §31.18〜31.19、物理設計は`integrated/database-design.md` §49.9を正とする。System Scope Auditの実装・検証は未完了だが、設計Gateの未決事項ではない。
+
+External Audit PreservationのPhase 2範囲は、Audit永続化、Transactional Outbox、承認済みIntegrity検証、配送状態管理、Retry / Hold、重大異常の検知・記録。外部保全サービスとの自動連携、別マシンへの自動複製、高度な外部保全運用は後続Phaseへ移す。Audit Hash V1はコード上の実装有無と設計承認の有無を分け、未承認仕様を承認済みとして扱わない。
+
+### G-01 最終状態
+
+| Gate | 状態 |
+|---|---|
+| G-01-A Backup / Restore | 基本方針確定、詳細契約の整合確認 |
+| G-01-B Security / Privacy | 設計Gate CLOSED — API/Identity/Permission/Audit契約を統合済み。実装Gate OPEN — System Scope Event、`SYSTEM_SHA256_V1`、Security Payload、Snapshot検証、3 Action配送の実装とテストが残る |
+| G-01-C Recovery Notification | 方針確定、R-13仕様に従って実装 |
+| G-01-D API Error Contract | 基本方針確定、既存仕様との整合確認 |
+
+Notification WorkerはBackend内で実行する。Backendと独立したWorkerプロセス、Worker種別ごとの独立Runtime、高度なCPU / Memory / Concurrency等のResource Isolationは後続Phaseへ移す。
+
+### 1.4 スコープ変更履歴
+
+| 日付 | 変更 | 理由 |
+|---|---|---|
+| 2026-12-05 | Q1〜Q3確定判断、G-01最終状態、R-13 Backend内Worker、R-14独立プロセス後続化、External Audit PreservationのPhase 2境界を反映。R-17を手動・ユーザー外部保管に限定し、R-12対象データ限定、R-11高度Monitoring/R-19専用会話の後続化を明記。 | 最終実装計画と確定回答を同期し、旧要件のPhase適用範囲を明確化するため。 |
+| 2026-12-06 | G-01-B最小契約とR-09 System Scope Audit契約をSecurity / Database / Worker設計へ統合。設計GateをCLOSED、実装GateをOPENとして分離。 | 実装開始に必要な設計を固定し、`JCS_SHA256_V1`候補の承認状態を変えずに残作業を実装側へ移すため。 |
 
 ---
 
@@ -90,7 +146,7 @@ Phase 2では、Memoryの登録・検索・選択・回答Contextへの利用、
 | ID | 要求 | 状態 | 主な残作業 |
 |---|---|---|---|
 | R-01 | Operation Lifecycle | PARTIAL | Execution Worker、全状態遷移、Recovery連携 |
-| R-02 | Idempotency | PARTIAL | 全Operation API、応答不明時の再取得・再開 |
+| R-02 | Idempotency | PARTIAL | RepositoryのBinding / Transaction基盤あり。Generic Request Digest、Versioned Secret、API適用、Cleanup連動期限は未実装 |
 | R-03 | Distributed Lock | PARTIAL | Recovery優先制御、Operation Workerとの統合 |
 | R-04 | Feature State | NOT_IMPLEMENTED | ACTIVE / RECOVERING / DISABLED管理 |
 | R-05 | Recovery | PARTIAL | Recovery Orchestrator、再起動後の再開、15分期限、全体検証 |
@@ -143,6 +199,8 @@ Relation判断、暗号化Review、Publish制御などの部品は存在する�
 
 Audit Outboxの配送基盤は主要部分が実装されている。
 
+Phase 2ではR-13 Recovery Notificationを必須とし、Notification Outbox / WorkerをBackend内で実行する。Claim / Lease / Fencing、Recipient別送信状態、Recovery ID + Event IDによる重複排除、Severity別通知、最大5回Retry、未送信・未解決状態の保持、Pending / Stale検査を含む既存要件を維持する。R-14の独立Workerプロセス、Worker種別ごとの独立Runtime、高度なResource Isolationは後続Phaseへ移す。R-11の高度Metric収集、統計的異常検知、Dashboardも後続Phaseへ移し、Audit完全性の最低限、重大異常時の安全停止、未解決状態の保持はPhase 2に残す。
+
 確認できているもの：
 
 - Outbox Claim
@@ -160,11 +218,11 @@ Audit Outboxの配送基盤は主要部分が実装されている。
 - 全業務Event生成元への接続
 - Audit Gap検出
 - 24時間照合
-- Monitoring Metric / 閾値
+- 高度Monitoring Metric / 統計的閾値・Dashboard（後続Phase）
 - 異常履歴
 - Admin Recovery
 - Recovery Notification
-- External Audit Preservation
+- External Audit Preservationの自動連携・別マシン複製・高度運用（後続Phase）
 
 #### Audit Hash V1の承認状態
 
@@ -200,8 +258,8 @@ Audit Hash V1は実装およびテストが存在するが、現行設計書で�
 | ④ | Audit Event Association | PARTIAL | Operationの作成・開始イベントを確認。全業務Event生成元の網羅は未確認 |
 | ⑤ | Backup / Restore | NOT_IMPLEMENTED | Archive、暗号化、Inspection、Plan / Executeが未実装 |
 | ⑥ | Data Lifecycle / Retention | NOT_IMPLEMENTED | Dependency / Retention Registry、Cleanup Worker、Hold処理が未実装 |
-| ⑦ | Security / Identity / Authorization | DESIGN_BLOCKED | Identity、Device Credential、Token、RBAC / Scope、Secret管理方式が未確定 |
-| ⑧ | Privacy / Data Governance | DESIGN_BLOCKED | Privacy Permission、データ分類Matrix、個別データ制御が未確定 |
+| ⑦ | Security / Identity / Authorization | PARTIAL | 固定OWNER / Allowed Device Credential / Human Session / USER Scopeの方針を統合中。Device Credentialを根拠とするSession発行・関連付け、API/DB統合、Worker Capability詳細の実装・検証が未完了 |
+| ⑧ | Privacy / Data Governance | PARTIAL | Permission Status、Category、Purpose、Provider方針、専用Table候補は承認・記録済み。Database Designへの物理設計反映、Audit Outbox原子性のAccepted設計との整合が未完了 |
 
 ### 4.1 重要な設計ブロッカー
 
@@ -455,24 +513,130 @@ DynamoDB Localでは一部のIntegration Testが成功しているが、以下�
 
 | Task ID | 対象 | 作業内容 | 優先度 |
 |---|---|---|---|
-| T01 | R-01〜03 | Operation / Idempotency / Lock統合、Execution Worker、Checkpoint、Recovery連携 | Critical |
-| T02 | R-04〜08 | Feature State、Recovery、Cancellation、Verification、Relation修復 | Critical |
-| T03 | R-09 | Hash V1承認、全Event生成元接続、Snapshot / Hash統合 | Critical |
-| T04 | R-09〜11 | Audit Gap、Monitoring、外部監査保全 | High |
-| T05 | R-09 / R-13 | Admin Recovery、Hold / FAILED解決、Notification | High |
-| T06 | R-07 | Relation CRUD、整合性検査、修復・保留統合 | High |
-| T07 | R-15 / R-18 | Memory管理API、管理UI、Explicit Re-registration UX | High |
-| T08 | R-16 | Preference UI、Permission境界、変更履歴統合 | High |
-| T09 | R-17 | Manual Backup / Restore | High |
-| T10 | R-19 | Recovery Conversation | Medium |
-| T11 | R-12 | Cleanup / Retention Worker | High |
-| T12 | R-20 | 共通API Error Contract | High |
-| T13 | R-14 | 独立Execution Worker Runtime | Medium |
-| T14 | Q7 / Q8 | Security / Identity / Privacy設計確定・実装 | Critical |
-| T15 | Q6 / R-12 | Dependency / Retention Policy Registry、Cleanup競合ルール | High |
-| T16 | 全ID | Requirement/Test ID連携、Phase 2 E2E、CI Gate | High |
+| T01 | G-01-A/B/D | Backup/Restore詳細契約、Security/Privacy具体方式、API Error Contractの既存仕様整合を設計・確認 | P0前提 |
+| T02 | R-02 | IMP-001〜008に沿ってSchema/Projection、Key/Version、Generic Digest/Secret、Binding期限/API接続を完成 | P0 |
+| T03 | R-01/R-03/R-04 | Operation状態・History/Checkpoint、Lock/Fencing、Feature StateをAPI/Worker経路へ統合 | P0 |
+| T04 | R-01/R-05/R-08 | Backend内Worker、Pending再発見、結果不明照合、再起動再開、Recovery Verification | P0 |
+| T05 | R-07 | Phase 2 Relation CRUDと整合性検査/安全修復をOperation/Recoveryへ接続 | P0 |
+| T06 | R-09/R-13 | 重要Event生成元をOutboxへ接続し、Backend内Notification Outbox/Worker、Claim/Lease/Fencing、Recipient別状態、Recovery ID + Event ID重複排除、Severity別通知、Retry最大5回、未送信保持、Pending/Stale検査を実装 | P0 |
+| T07 | R-10 | Sequence/Outboxによる基本Audit Gap検知、保留・証拠ベース調査 | P1 |
+| T08 | R-12/横断⑥ | Phase 2データのみを対象に、依存/未解決/Backup保護付きCleanupを実装 | P1 |
+| T09 | R-17/横断⑤ | 手動暗号化Memory Backup/Restore、Archive検証、権限・安全な切替/失敗保護 | P0 |
+| T10 | R-15/R-16/R-18 | Memory管理基本UI、Preference UI、Explicit Re-registrationをAPI接続 | P1 |
+| T11 | R-06 | 安全境界Cancellationと状態競合制御 | P1 |
+| T12 | R-20 | 共通Error Contractを主要Phase 2 APIに適用 | P0 |
+| T13 | 横断⑦/⑧ / G-01-B | CLOSED済み設計契約を実装。Session認証、USER Scope、Permission Default Deny、Security Audit Event／SYSTEM_SHA256_V1、Transaction原子性、Migration安全性を実装し、Unit/API/DynamoDB Localテストを完了 | P0 |
+| T14 | P0/P1全体 | 要求ID/Test ID、DynamoDB Local IT、障害/再起動/競合テストと主要API E2E | 完成Gate |
 
-※ T01〜T16は調査時点の大項目。実装着手前に、具体的な実装単位・依存関係・完了条件へ分割する。
+後続Phaseへ移管：R-11高度Monitoring、R-14独立Runtime化・高度Resource Isolation、R-19 Recovery専用会話、R-17自動Backup/Cloud Backup/NAS自動二重保存/複数端末同期/Conversation History Backup、External Audit Preservationの自動連携・別マシン複製・高度運用。Backend内Workerの再起動復旧、R-13 Notification Outbox/Workerと通知要件、Phase 2 Audit永続化・Integrity検証・Retry/Hold・重大異常記録、手動Backup安全要件はPhase 2に残す。
+
+※ T01〜T14は今回の最終実装計画上の大項目。実装着手前に、具体的な実装単位・依存関係・完了条件へ分割する。
+
+### 8.1 R-02 Idempotency詳細タスク（2026-12-05更新）
+
+以下はQ1〜Q94の決定本文と現在のHEAD / 作業ツリー上で確認した実装との差分である。AWS実環境検証はPhase 2対象外とし、いずれのTaskにも追加しない。Q93 / Q94は正式仕様へ反映済み。
+
+#### R02-IMP-001：設計契約・API・Database整合性確定
+
+- **Priority / Status:** Critical / PARTIALLY_IMPLEMENTED
+- **Dependencies:** Q89〜Q92に基づくAPI・Database設計書同期、Export / Restore Execute Projectionの確定
+- **Scope:** Q判断の追跡、Export / Restore Executeの対象、Digest Projection、Binding Key・Cleanup期限の資料間整合を確定する。
+- **Files / Components:** `docs/R-02_Idempotency_正式仕様書.md`; `docs/integrated/api-design.md` §40.6、§40.18〜40.19、§44.4; `docs/integrated/database-design.md` §49.4; R-02 API/Application契約
+- **Implementation / Done:** ExportとRestore ExecuteのSchema・Projectionが一意であること、既存Accepted PK/SKとQ92期限が資料間で整合すること、Q1〜Q94の全判断を追跡できること。
+- **Tests:** 設計同期のレビュー。実装後はSchema / Projection仕様に基づくUnit Test。
+- **AWS real environment verification:** なし（Phase 2対象外）。
+- **Current gap:** Q93のKey構造とQ94の自動削除除外は正式仕様とタスクへ反映済み。API §40.6のExport非Idempotency記述がQ89と矛盾し、DB §49.4はQ92期限との同期が必要。PassphraseはQ89と既存Request SchemaからDigest対象と導けるが、Restore settings Projectionは未確定。
+
+#### R02-IMP-002：Request Schema / Validation
+
+- **Priority / Status:** High / DESIGN_REQUIRED
+- **Dependencies:** IMP-001
+- **Scope:** Export Schema V1、Restore Execute Schema V1、Strict Validation、Unknown / null / omittedの扱い、RFC 3339検証。
+- **Files / Components:** 新規R-02 Application Validation / Schema Registry（Packageは実装時に既存構成へ合わせる）; API §40.4、§40.18
+- **Implementation / Done:** Operation Type別Schemaがコード化され、Validation失敗時にDigest生成・Operation受付を行わない。
+- **Tests:** Schemaごとの必須・任意・型・制約・Unknown・Null/Omitted・日付Unit Test、受付拒否Test。
+- **AWS real environment verification:** なし（Phase 2対象外）。
+- **Current gap:** API側のExport / Restore input constraintsは存在するがGeneric Operation Schema / Registryとして接続されていない。PassphraseはQ89に基づく適用解釈で含める。Restore ExecuteのPlan settings ProjectionとIf-Matchの扱いは未確定。
+
+#### R02-IMP-003：Idempotency Key / Version Registry
+
+- **Priority / Status:** High / PARTIALLY_IMPLEMENTED
+- **Dependencies:** IMP-001、IMP-002
+- **Scope:** UUID v4 / Variant厳密検証、小文字正規化、SHA-256 Key Hash、32-byte Binary属性、Schema × Digest Static Registry。
+- **Files / Components:** `backend/src/main/java/com/projectalice/backend/operation/infrastructure/persistence/dynamodb/DynamoDbOperationKeys.java`; `DynamoDbOperationRepository.java`; 新規Key / Registry Component
+- **Implementation / Done:** 厳密UUID検証と正規化、Binary Key Hash保存、欠番・再利用のないVersion Registry、許可組合せ検証。
+- **Tests:** UUID境界 / Variant / Case、Hash固定値・32-byte、Registry組合せ・未知Version Unit Test。
+- **AWS real environment verification:** なし（Phase 2対象外）。
+- **Current gap:** RepositoryにはKey文字列のSHA-256 Hex化とQ93に合うPK/SK形状がある。UUID v4検証 / 入力小文字正規化、32-byte Binary属性、Static Version Registryは未接続。
+
+#### R02-IMP-004：Generic Request Digest
+
+- **Priority / Status:** High / NOT_IMPLEMENTED
+- **Dependencies:** IMP-001、IMP-002、IMP-003
+- **Scope:** RFC 8785 JCS、Projection、Domain Separation + 4-byte big-endian Length Prefix、HMAC-SHA-256、constant-time比較、64 KiB上限。
+- **Files / Components:** 新規Generic Operation Digest Service / Canonical Projection。既存の`HmacMemoryIdempotencyDigester`は別契約であり、互換性を確認せず流用しない。
+- **Implementation / Done:** 確定済みOperation Type別Projectionと固定Test VectorでDigest bytes / outputが一致し、Digest不一致を安全に判定する。
+- **Tests:** JCS、Prefix bytes、HMAC vectors、64 KiB境界、Constant-Time比較呼出し、Schema別Projection Unit Test。
+- **AWS real environment verification:** なし（Phase 2対象外）。
+- **Current gap:** Generic Operation Repositoryは任意String Digestを受け取るだけ。Generic HMAC / JCS生成器は確認できない。
+
+#### R02-IMP-005：Generic Secret Provider
+
+- **Priority / Status:** High / NOT_IMPLEMENTED
+- **Dependencies:** IMP-001、IMP-003
+- **Scope:** Local Provider、AWS Secrets Manager Providerのコード、明示Active Version、起動時ロード、旧Version取得、HMAC Service内へのSecret隔離、Fail Closed。
+- **Files / Components:** 新規Secret Provider / HMAC Service、Operation Configuration。Memory Mutation用Providerとは契約を分けて評価する。
+- **Implementation / Done:** Active Secret取得失敗で起動失敗、Binding参照Version取得失敗で受付失敗。SecretをApplication Service / Repository / Logへ渡さない。
+- **Tests:** Provider単体、起動時失敗、Active / old Version選択、欠落Version、ログ漏えい防止Unit Test。
+- **AWS real environment verification:** なし（Phase 2対象外。AWS Providerのコード実装と実環境検証は区別）。
+- **Current gap:** Memory用HMAC実装は存在するがGeneric契約（version selection、domain、HMAC input）と異なる。Generic Providerは未確認。Q94のためSecret / Digest Version自動削除やBinding参照Cleanupは追加しない。
+
+#### R02-IMP-006：Binding Persistence / Expiry
+
+- **Priority / Status:** Critical / PARTIALLY_IMPLEMENTED
+- **Dependencies:** IMP-003、IMP-004、IMP-005
+- **Scope:** Q93 Accepted PK/SK維持、Binary `keyHash`、Digest / Schema / Secret Version属性、createdAt / expiresAt、Cleanup完了後90日、Conditional Update。Version参照追跡や旧Version自動削除は含めない（Q94）。
+- **Files / Components:** `DynamoDbOperationRepository.java`; `DynamoDbOperationKeys.java`; `DynamoDbOperationMapper.java`; `DynamoDbOperationRepositoryIT.java`; `DynamoDbOperationRepositoryTest.java`; `DynamoDbOperationPersistenceMapperTest.java`; DB §49.4 / Cleanup final transaction.
+- **Implementation / Done:** Bindingが必要属性を往復し、Cleanup完了前に失効せず、Cleanup後に`max(createdAt+90d, cleanupCompletedAt+90d)`を論理判定してTTL物理削除待ちなしで原子的再利用できる。
+- **Tests:** Mapper round-trip、Cleanup前後期限、TTL未削除、期限切れConditional Update、同時再利用、Transaction原子性のDynamoDB Local IT。
+- **AWS real environment verification:** なし（Phase 2対象外）。
+- **Current gap:** Operation / History / Binding作成Transaction、Strong Read、Conflict再取得、期限切れCleanup Binding再利用の基盤はある。現行BindingはKey Hash属性をString保存しVersion属性がなく、Cleanup完了前後のQ92期限は未実装。Q93で確定したPK/SK形状自体は既存形状と一致する。
+
+#### R02-IMP-007：Application Acceptance / Error Mapping
+
+- **Priority / Status:** High / NOT_IMPLEMENTED
+- **Dependencies:** IMP-001〜IMP-006
+- **Scope:** Generic Operation Type制約、Validation / Version / Binding再送、Digest / Secret選択・比較、ExportとRestore Executeへの接続、競合分類、Error Mapping。
+- **Files / Components:** 新規Operation Application Use Case / API adapters; `OperationRepository`; `Conversation` API error mappingは既存パターン参照。Backup API controller / use caseは現行Backendに見当たらない。
+- **Implementation / Done:** Same Key / Same Requestは既存Operationへ収束、異なるRequestは409、未登録Versionは422、Secret障害は503、期限切れBindingは仕様通り再利用。
+- **Tests:** Application Unit Test、Export / Restore Execute API Integration Test、Transaction Cancellation Reason分類Test。
+- **AWS real environment verification:** なし（Phase 2対象外）。
+- **Current gap:** Operation Repository Portは存在するがGeneric Operation Application / Export・Restore API接続は確認できない。
+
+#### R02-IMP-008：Integration / Concurrency / Security Test
+
+- **Priority / Status:** High / PARTIALLY_IMPLEMENTED
+- **Dependencies:** IMP-002〜IMP-007
+- **Scope:** Repository / API / Concurrency / Version / Secret / digest Test一式。
+- **Files / Components:** `backend/src/test/java/com/projectalice/backend/operation/infrastructure/persistence/dynamodb/DynamoDbOperationRepositoryIT.java`; `DynamoDbOperationRepositoryTest.java`; `DynamoDbOperationPersistenceMapperTest.java`; 新規Digest / Provider / API Test。
+- **Implementation / Done:** Same-Key競合、異なるOperation Type / Request、Cross-User、期限切れ・Cleanup境界、秘密情報非漏洩、固定Vector、API結果、Transaction原子性のLocal Testが成功。
+- **Tests:** Unit + DynamoDB Local IT + API Integration / concurrency Tests。AWS実環境を使わずに実行する。
+- **AWS real environment verification:** なし（Phase 2対象外）。
+- **Current gap:** Operation Repository ITはTransaction / Lock / parallel create / Binding reuseを扱い、Unit TestはDigestとOperation Type競合を扱う。Generic digest / API / same-Key concurrency / secret rotationを網羅する一式ではない。今回この文書更新ではテストを実行していない。
+
+#### R-02推奨順序
+
+```text
+IMP-001 (設計Gate)
+  ├─ IMP-002 (Request Schema / Validation)
+  └─ IMP-003 (Key / Version Registry)
+       ├─ IMP-004 (Generic Digest) ──┐
+       └─ IMP-005 (Secret Provider) ─┴─> IMP-006 (Binding Persistence / Expiry)
+                                           └─> IMP-007 (Application / API)
+                                                  └─> IMP-008 (Integration / Concurrency / Security Tests)
+```
+
+IMP-002、IMP-003はIMP-001でスキーマ投影とKey / Database契約が確定した後、独立して並行実装可能。IMP-004とIMP-005はRegistry / Schemaの契約確定後に分担可能。IMP-006以降はそれらのインターフェースが安定してから進める。
 
 ---
 
@@ -512,12 +676,12 @@ DynamoDB Localでは一部のIntegration Testが成功しているが、以下�
 
 対象：
 
-- R-09 Audit Capacity
-- R-10 Audit Gap
-- R-11 Audit Monitoring
-- R-13 Recovery Notification
-- Admin Recovery
-- External Audit Preservation
+- R-09重要Audit生成元・配送
+- R-13 Recovery Notification（Phase 2必須）
+- R-10基本Gap検知（P1）
+- Admin Recoveryの安全な最低限経路
+
+R-11高度MonitoringとExternal Audit Preservationの自動連携・別マシン複製・高度運用は後続Phaseへ移す。Audit永続化、Transactional Outbox、承認済みIntegrity検証、配送状態、Retry / Hold、重大異常の検知・記録はPhase 2に残す。
 
 ### Step 5：Memory管理機能完成
 
@@ -540,11 +704,11 @@ DynamoDB Localでは一部のIntegration Testが成功しているが、以下�
 
 対象：
 
-- R-14 Runtime Isolation
-- R-19 Recovery Conversation
 - R-20 API Error Contractの全体適用
 - Requirement/Test ID連携
 - Phase 2 E2E
+
+R-14の独立Runtime化とR-19 Recovery Conversationは後続Phase。Backend内Workerの永続状態と再起動復旧はStep 3のP0要件に残す。
 
 ---
 
@@ -580,8 +744,8 @@ Phase 2は、単に各機能のコードが存在することやUnit Testが成�
 - Hash / Snapshot検証が行われる。
 - Claim / Lease / Retry / Hold / FAILED / Reconciliationが機能する。
 - 3 Action TransactionとSequence整合性が保証される。
-- Audit Gap、Monitoring、Admin Recoveryが機能する。
-- External Audit Preservationが検証される。
+- Audit Gapの基本検知が機能し、R-13通知が既存要件どおり機能する。
+- 高度Audit MonitoringおよびExternal Audit Preservationの自動連携・別マシン複製・高度運用は後続Phaseとする。Audit永続化、Transactional Outbox、承認済みIntegrity検証、配送状態、Retry/Hold、重大異常の検知・記録はPhase 2 Gateに残す。Hash V1は実装有無と設計承認を分離する。
 
 ### 10.5 Backup / Cleanup
 
@@ -602,7 +766,7 @@ Phase 2は、単に各機能のコードが存在することやUnit Testが成�
 - Unit / Integration / DynamoDB Local ITが成功する。
 - 再起動・競合・重複・Unknown・障害系テストが成功する。
 - iOS実機を含むPhase 2 E2Eが成功する。
-- AWS IAM / Streams / 運用監視を含む本番相当の確認が完了している。
+- DynamoDB LocalでPhase 2のTransaction/競合/再起動テストが成功する。AWS IAM/Streamsの実環境検証は本書のローカル完了Gateに含めず、運用開始前の別Gateとして管理する。
 
 ---
 

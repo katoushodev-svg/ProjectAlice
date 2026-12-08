@@ -8,6 +8,10 @@
 - 承認済み設計、未承認候補、未決事項、HEADで確認できる実装・テスト状況を区別する。実装済みであっても設計承認済みとは限らない。
 - [正式DB設計](integrated/database-design.md)と[Phase 2 Backend設計](Phase2_Backend_Implem.md)をSource of Truthとし、本契約はWorkerの実装契約と実装状況を示す。両資料で未承認候補とされたHash V1仕様は本契約でも未承認として扱う。
 
+### G-01-B Scope Compatibility
+
+The accepted System Scope Security Event design is normative in `docs/security-design.md` §31.19; physical keys and transaction conditions are in `docs/integrated/database-design.md` §49.9. It reuses R-09 Coordination storage and the existing Delivery Worker, adds no Audit Table / Worker / Runtime, preserves User keys and the unapproved `JCS_SHA256_V1` candidate, and never fabricates a `userId`. The current code still requires a non-empty `userId` and its Hash V1 verifier does not implement `SYSTEM_SHA256_V1` or the Security payload schemas. Therefore System Security Events must not be delivered until those code paths and tests are implemented. Do not bypass integrity verification or count unsupported events as delivered. G-01-B design gate is CLOSED; the implementation gate remains OPEN.
+
 ### 状態の読み方
 
 - **設計確定:** Source of Truthに確定事項として記載された契約。
@@ -362,6 +366,7 @@ Outboxのトップレベル属性は`eventId`、`userId`、`sequence`、`eventTy
 
 - Hash V1候補の人間承認、既存DBデータ分布・移行対象、信頼できる再計算証拠。
 - 管理者操作の認可・監査責務、通知先・頻度、Clock skew / Lease余裕、SDK内部Retry上限等（第11節参照）。
+- `SYSTEM_SHA256_V1`とPhase 2 Security Event契約は設計確定済み（`security-design.md` §31.19）。Audit Event / Snapshot / Mapper / Workerへの実装および関連テストは未完了。
 
 ### 本番利用・環境境界
 
