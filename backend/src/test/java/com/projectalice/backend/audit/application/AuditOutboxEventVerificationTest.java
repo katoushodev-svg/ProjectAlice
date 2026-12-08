@@ -61,11 +61,11 @@ class AuditOutboxEventVerificationTest {
     }
 
         @Test
-        void missingOptionalOutboxAttributesAreUnknownNotAssumedNull() {
+        void explicitNullOutboxAttributesMustMatchEventNullExactly() {
                 AuditOutbox missing = new AuditOutbox("event", "user", 1, "OPERATION_CREATED", null, AT, 1,
                                 null, AuditOutboxStatus.PENDING, 0, null, null, 0, null, null, AT);
                 var event = event("event", "user", 1, "OPERATION_CREATED", "INFO", AT, 1, "{}");
-                assertEquals(AuditOutboxEventVerification.Result.UNVERIFIABLE,
+                assertEquals(AuditOutboxEventVerification.Result.MISMATCH,
                                 AuditOutboxEventVerification.compareKnownFields(missing, event));
         }
 }

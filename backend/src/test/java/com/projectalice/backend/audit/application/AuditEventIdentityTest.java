@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 
 import com.projectalice.backend.audit.domain.AuditEvent;
+import com.projectalice.backend.audit.domain.AuditScope;
 import java.lang.reflect.RecordComponent;
 import java.time.Instant;
 import java.util.Arrays;
@@ -56,17 +57,26 @@ class AuditEventIdentityTest {
                 Map.entry("correlationId", "correlation-2"),
                 Map.entry("timestamp", AT.plusNanos(1)),
                 Map.entry("schemaVersion", 2),
+                Map.entry("payloadVersion", 1),
                 Map.entry("payload", "{ \"a\": 1 }"),
                 Map.entry("eventHash", "hash-2"),
                 Map.entry("hashVersion", "v2"));
         Set<String> components = Arrays.stream(AuditEvent.class.getRecordComponents())
                 .map(RecordComponent::getName).collect(Collectors.toSet());
+        components.remove("scope"); // Scope changes also require changing the USER/SYSTEM userId invariant.
         assertEquals(components, alternatives.keySet());
         for (var entry : alternatives.entrySet()) {
             AuditEvent changed = withComponent(event(), entry.getKey(), entry.getValue());
             assertEquals(MISMATCH, AuditEventIdentity.compareFullySpecified(event(), changed), entry.getKey());
             assertEquals(MISMATCH, AuditEventIdentity.compareFullySpecified(changed, event()), entry.getKey());
         }
+        AuditEvent userScope = event();
+        AuditEvent systemScope = new AuditEvent(userScope.eventId(), null, userScope.sequence(),
+                "SECURITY_WORKER_ACTION", userScope.severity(), userScope.actorType(), userScope.actorId(),
+                userScope.targetType(), userScope.targetId(), userScope.operationId(), userScope.recoveryId(),
+                userScope.correlationId(), userScope.timestamp(), userScope.schemaVersion(), userScope.payload(),
+                userScope.eventHash(), userScope.hashVersion(), AuditScope.SYSTEM, userScope.payloadVersion());
+        assertEquals(MISMATCH, AuditEventIdentity.compareFullySpecified(userScope, systemScope));
     }
 
     @Test

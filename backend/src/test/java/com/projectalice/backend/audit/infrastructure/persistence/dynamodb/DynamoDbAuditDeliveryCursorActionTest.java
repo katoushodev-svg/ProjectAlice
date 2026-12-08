@@ -22,7 +22,7 @@ class DynamoDbAuditDeliveryCursorActionTest {
         assertEquals("coordination", put.tableName());
         assertEquals("attribute_not_exists(pk) AND attribute_not_exists(sk)", put.conditionExpression());
         assertEquals(DynamoDbAuditMapper.cursorItem(new AuditDeliveryCursor(USER, 1, 1)), put.item());
-        assertEquals(6, put.item().size());
+        assertEquals(7, put.item().size());
         assertEquals("AUDIT_DELIVERY_CURSOR", put.item().get("itemType").s());
         assertEquals(USER, put.item().get("userId").s());
         assertEquals("1", put.item().get("lastDeliveredSequence").n());

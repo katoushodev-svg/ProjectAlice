@@ -1,12 +1,13 @@
 package com.projectalice.backend.audit.infrastructure.persistence.dynamodb;
 
-import com.projectalice.backend.audit.application.AuditEventHashV1;
+import com.projectalice.backend.audit.application.AuditEventIntegrity;
 import com.projectalice.backend.audit.application.port.AuditRepository.Claim;
 import com.projectalice.backend.audit.application.port.AuditRepository.OutboxRef;
 import com.projectalice.backend.audit.domain.AuditDeliveryCursor;
 import com.projectalice.backend.audit.domain.AuditEvent;
 import com.projectalice.backend.audit.domain.AuditOutbox;
 import com.projectalice.backend.audit.domain.AuditOutboxStatus;
+import com.projectalice.backend.audit.domain.AuditScope;
 import com.projectalice.backend.audit.infrastructure.AuditTableNames;
 import java.time.Instant;
 import java.util.HashMap;
@@ -34,7 +35,7 @@ final class DynamoDbAuditDeliveryTransaction {
         Objects.requireNonNull(claim.ownerId(), "claim owner must not be null");
         Objects.requireNonNull(claim.leaseExpiresAt(), "claim lease must not be null");
 
-        OutboxRef expected = new OutboxRef(observed.userId(), observed.sequence(), observed.eventId());
+        OutboxRef expected = new OutboxRef(observed.userId(), observed.sequence(), observed.eventId(), observed.scope());
         if (!expected.equals(claim.ref()) || observed.status() != AuditOutboxStatus.PROCESSING
                 || !claim.ownerId().toString().equals(observed.claimOwnerId())
                 || claim.epoch() < 1 || claim.epoch() != observed.claimEpoch()
@@ -47,8 +48,10 @@ final class DynamoDbAuditDeliveryTransaction {
             throw new IllegalArgumentException("complete event snapshot is required");
         }
         AuditEvent event = observed.eventSnapshot().event();
-        if (AuditEventHashV1.verify(event) != AuditEventHashV1.Verification.VALID) {
-            throw new IllegalArgumentException("A valid Hash V1 event is required for delivery");
+        if (AuditEventIntegrity.verify(event) != com.projectalice.backend.audit.application.SystemAuditEventHashV1.Verification.VALID
+                || event.scope() != observed.scope() || !Objects.equals(event.userId(), observed.userId())
+                || event.payloadVersion() != observed.payloadVersion()) {
+            throw new IllegalArgumentException("A valid scoped Audit event is required for delivery");
         }
         // The domain validates the snapshot against all known outbox event fields.
         AttributeValue snapshot = DynamoDbAuditMapper.outboxItem(observed).get("eventSnapshot");
@@ -66,9 +69,10 @@ final class DynamoDbAuditDeliveryTransaction {
                 Map.entry("#snapshot", "eventSnapshot"), Map.entry("#updated", "updatedAt"),
                 Map.entry("#expires", "expiresAtEpochSeconds"), Map.entry("#type", "eventType"),
                 Map.entry("#timestamp", "timestamp"), Map.entry("#schema", "schemaVersion"),
+                Map.entry("#scopeType", "scopeType"), Map.entry("#payloadVersion", "payloadVersion"),
+                Map.entry("#eventHash", "eventHash"), Map.entry("#hashVersion", "hashVersion"),
                 Map.entry("#severity", "severity"), Map.entry("#payload", "payload")));
         Map<String, AttributeValue> values = new HashMap<>(Map.ofEntries(
-                Map.entry(":user", DynamoDbAuditKeys.s(observed.userId())),
                 Map.entry(":sequence", DynamoDbAuditKeys.n(observed.sequence())),
                 Map.entry(":event", DynamoDbAuditKeys.s(observed.eventId())),
                 Map.entry(":processing", DynamoDbAuditKeys.s("PROCESSING")),
@@ -84,22 +88,33 @@ final class DynamoDbAuditDeliveryTransaction {
                 Map.entry(":type", DynamoDbAuditMapper.outboxItem(observed).get("eventType")),
                 Map.entry(":timestamp", DynamoDbAuditKeys.s(observed.timestamp().toString())),
                 Map.entry(":schema", DynamoDbAuditKeys.n(observed.schemaVersion()))));
+        values.put(":scope", DynamoDbAuditKeys.s(observed.scope().name()));
+        if (observed.scope() == AuditScope.USER) values.put(":user", DynamoDbAuditKeys.s(observed.userId()));
+        if (observed.payloadVersion() > 0) values.put(":payloadVersion", DynamoDbAuditKeys.n(observed.payloadVersion()));
+        if (observed.eventHash() != null) values.put(":eventHash", DynamoDbAuditKeys.s(observed.eventHash()));
+        if (observed.hashVersion() != null) values.put(":hashVersion", DynamoDbAuditKeys.s(observed.hashVersion()));
         String condition = "attribute_exists(#pk) AND attribute_exists(#sk)"
-                + " AND #user = :user AND #sequence = :sequence AND #event = :event"
+                + (observed.scope() == AuditScope.USER
+                    ? " AND #user = :user AND (attribute_not_exists(#scopeType) OR #scopeType = :scope)"
+                    : " AND attribute_not_exists(#user) AND #scopeType = :scope")
+                + " AND #sequence = :sequence AND #event = :event"
                 + " AND #status = :processing AND #owner = :owner AND #epoch = :epoch"
                 + " AND #lease = :lease AND #lease > :now AND #purpose = :delivery"
                 + " AND #snapshot = :snapshot AND #type = :type AND #timestamp = :timestamp"
                 + " AND #schema = :schema"
+                + (observed.payloadVersion() > 0 ? " AND #payloadVersion = :payloadVersion" : " AND attribute_not_exists(#payloadVersion)")
+                + (observed.eventHash() == null ? " AND attribute_not_exists(#eventHash)" : " AND #eventHash = :eventHash")
+                + (observed.hashVersion() == null ? " AND attribute_not_exists(#hashVersion)" : " AND #hashVersion = :hashVersion")
                 + optionalCondition("#severity", ":severity", observed.severity(), values)
                 + optionalCondition("#payload", ":payload", observed.payload(), values);
         Update outboxUpdate = Update.builder().tableName(tables.coordinationTableName())
-                .key(DynamoDbAuditKeys.outboxKey(observed.userId(), observed.sequence(), observed.eventId()))
+                .key(DynamoDbAuditKeys.outboxKey(observed.scope(), observed.userId(), observed.sequence(), observed.eventId()))
                 .conditionExpression(condition)
                 .updateExpression("SET #status = :completed, #updated = :updated, #expires = :expires")
                 .expressionAttributeNames(names).expressionAttributeValues(values).build();
         return List.of(TransactWriteItem.builder().put(eventPut).build(),
                 TransactWriteItem.builder().update(outboxUpdate).build(),
-                DynamoDbAuditDeliveryCursorAction.build(tables, observed.userId(), observed.sequence(), cursor));
+                DynamoDbAuditDeliveryCursorAction.build(tables, observed.scope(), observed.userId(), observed.sequence(), cursor));
     }
 
     private static String optionalCondition(String name, String key, String value,

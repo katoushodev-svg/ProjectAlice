@@ -19,12 +19,16 @@ public final class AuditOutboxEventVerification {
         if (outbox == null || event == null) return Result.UNVERIFIABLE;
         if (!Objects.equals(outbox.eventId(), event.eventId())
                 || !Objects.equals(outbox.userId(), event.userId())
+                || outbox.scope() != event.scope()
                 || outbox.sequence() != event.sequence()
                 || !Objects.equals(outbox.eventType(), event.eventType())
-                || (outbox.severity() != null && !Objects.equals(outbox.severity(), event.severity()))
+                || !Objects.equals(outbox.severity(), event.severity())
                 || !Objects.equals(outbox.timestamp(), event.timestamp())
                 || outbox.schemaVersion() != event.schemaVersion()
-                || (outbox.payload() != null && !Objects.equals(outbox.payload(), event.payload()))) {
+                || !Objects.equals(outbox.payload(), event.payload())
+                || outbox.payloadVersion() != event.payloadVersion()
+                || (outbox.hashVersion() != null && (!Objects.equals(outbox.hashVersion(), event.hashVersion())
+                    || !Objects.equals(outbox.eventHash(), event.eventHash())))) {
             return Result.MISMATCH;
         }
         return Result.UNVERIFIABLE;

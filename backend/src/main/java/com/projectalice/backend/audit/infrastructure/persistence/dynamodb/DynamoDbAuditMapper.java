@@ -8,6 +8,7 @@ import com.projectalice.backend.audit.domain.AuditOutbox;
 import com.projectalice.backend.audit.domain.AuditOutbox.AuditEventSnapshot;
 import com.projectalice.backend.audit.domain.AuditOutboxStatus;
 import com.projectalice.backend.audit.domain.AuditSequence;
+import com.projectalice.backend.audit.domain.AuditScope;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
@@ -18,34 +19,51 @@ public final class DynamoDbAuditMapper {
     private static final Set<String> SNAPSHOT_FIELDS = Set.of(
             "version", "eventId", "userId", "sequence", "eventType", "severity",
             "actorType", "actorId", "targetType", "targetId", "operationId", "recoveryId",
+            "correlationId", "timestamp", "schemaVersion", "payload", "eventHash", "hashVersion", "scopeType", "payloadVersion");
+    private static final Set<String> LEGACY_SNAPSHOT_FIELDS = Set.of(
+            "version", "eventId", "userId", "sequence", "eventType", "severity", "actorType", "actorId",
+            "targetType", "targetId", "operationId", "recoveryId", "correlationId", "timestamp",
+            "schemaVersion", "payload", "eventHash", "hashVersion");
+    private static final Set<String> SYSTEM_SNAPSHOT_FIELDS = Set.of(
+            "version", "scopeType", "payloadVersion", "eventId", "sequence", "eventType", "severity",
+            "actorType", "actorId", "targetType", "targetId", "operationId", "recoveryId",
             "correlationId", "timestamp", "schemaVersion", "payload", "eventHash", "hashVersion");
 
     private DynamoDbAuditMapper() {}
 
     public static Map<String, AttributeValue> sequenceItem(AuditSequence sequence) {
-        Map<String, AttributeValue> item = new HashMap<>(DynamoDbAuditKeys.sequenceKey(sequence.userId()));
+        Map<String, AttributeValue> item = new HashMap<>(DynamoDbAuditKeys.sequenceKey(sequence.scope(), sequence.userId()));
         item.put("itemType", s("AUDIT_SEQUENCE_COUNTER"));
-        item.put("userId", s(sequence.userId()));
+        item.put("scopeType", s(sequence.scope().name()));
+        if (sequence.userId() != null) item.put("userId", s(sequence.userId()));
         item.put("lastSequence", n(sequence.lastSequence()));
         item.put("version", n(sequence.version()));
         return item;
     }
 
     public static AuditSequence toSequence(Map<String, AttributeValue> item) {
-        return new AuditSequence(requiredUserId(item), requiredLong(item, "lastSequence"), requiredLong(item, "version"));
+        AuditScope scope = readScope(item);
+        String userId = scope == AuditScope.USER ? requiredUserId(item) : null;
+        if (scope == AuditScope.SYSTEM && item.containsKey("userId")) throw new IllegalArgumentException("SYSTEM sequence must omit userId");
+        assertKey(item, DynamoDbAuditKeys.sequenceKey(scope, userId));
+        return new AuditSequence(userId, requiredLong(item, "lastSequence"), requiredLong(item, "version"), scope);
     }
 
     public static Map<String, AttributeValue> outboxItem(AuditOutbox outbox) {
         Map<String, AttributeValue> item = new HashMap<>(
-                DynamoDbAuditKeys.outboxKey(outbox.userId(), outbox.sequence(), outbox.eventId()));
+                DynamoDbAuditKeys.outboxKey(outbox.scope(), outbox.userId(), outbox.sequence(), outbox.eventId()));
         item.put("itemType", s("AUDIT_OUTBOX"));
+        if (!outbox.legacyUserEncoding()) item.put("scopeType", s(outbox.scope().name()));
         item.put("eventId", s(outbox.eventId()));
-        item.put("userId", s(outbox.userId()));
+        if (outbox.userId() != null) item.put("userId", s(outbox.userId()));
         item.put("sequence", n(outbox.sequence()));
         item.put("eventType", s(AuditEventType.fromValue(outbox.eventType()).name()));
         if (outbox.severity() != null) item.put("severity", s(outbox.severity()));
         item.put("timestamp", s(outbox.timestamp().toString()));
         item.put("schemaVersion", n(outbox.schemaVersion()));
+        if (!outbox.legacyUserEncoding() && outbox.payloadVersion() > 0) item.put("payloadVersion", n(outbox.payloadVersion()));
+        if (!outbox.legacyUserEncoding() && outbox.eventHash() != null) item.put("eventHash", s(outbox.eventHash()));
+        if (!outbox.legacyUserEncoding() && outbox.hashVersion() != null) item.put("hashVersion", s(outbox.hashVersion()));
         if (outbox.payload() != null) item.put("payload", s(outbox.payload()));
         item.put("status", s(outbox.status().name()));
         item.put("attemptCount", n(outbox.attemptCount()));
@@ -55,7 +73,7 @@ public final class DynamoDbAuditMapper {
         if (outbox.leaseExpiresAt() != null) item.put("leaseExpiresAtEpochMillis", n(outbox.leaseExpiresAt().toEpochMilli()));
         if (outbox.lastErrorCode() != null) item.put("lastErrorCode", s(outbox.lastErrorCode()));
         item.put("updatedAt", s(outbox.updatedAt().toString()));
-        if (outbox.eventSnapshot() != null) item.put("eventSnapshot", snapshotItem(outbox.eventSnapshot()));
+        if (outbox.eventSnapshot() != null) item.put("eventSnapshot", snapshotItem(outbox.eventSnapshot(), outbox.legacyUserEncoding()));
         if (outbox.claimPurpose() != null) item.put("claimPurpose", claimPurposeItem(outbox.claimPurpose()));
         if (outbox.status() == AuditOutboxStatus.COMPLETED) {
             item.put("expiresAtEpochSeconds", n(outbox.updatedAt().plusSeconds(7L * 24L * 60L * 60L).getEpochSecond()));
@@ -64,8 +82,12 @@ public final class DynamoDbAuditMapper {
     }
 
     public static AuditOutbox toOutbox(Map<String, AttributeValue> item) {
+        AuditScope scope = readScope(item);
+        String userId = scope == AuditScope.USER ? requiredUserId(item) : null;
+        if (scope == AuditScope.SYSTEM && item.containsKey("userId")) throw new IllegalArgumentException("SYSTEM outbox must omit userId");
+        assertKey(item, DynamoDbAuditKeys.outboxKey(scope, userId, requiredLong(item, "sequence"), requiredString(item, "eventId")));
         return new AuditOutbox(
-                requiredString(item, "eventId"), requiredString(item, "userId"),
+                requiredString(item, "eventId"), userId,
                 requiredLong(item, "sequence"), AuditEventType.fromValue(requiredString(item, "eventType")).name(),
                 optionalString(item, "severity"), Instant.parse(requiredString(item, "timestamp")),
                 Math.toIntExact(requiredLong(item, "schemaVersion")), optionalString(item, "payload"),
@@ -76,7 +98,9 @@ public final class DynamoDbAuditMapper {
                 optionalEpochMillis(item, "leaseExpiresAtEpochMillis"),
                 optionalString(item, "lastErrorCode"), Instant.parse(requiredString(item, "updatedAt")),
                 item.containsKey("eventSnapshot") ? toSnapshot(item.get("eventSnapshot")) : null,
-                item.containsKey("claimPurpose") ? toClaimPurpose(item.get("claimPurpose")) : null);
+                item.containsKey("claimPurpose") ? toClaimPurpose(item.get("claimPurpose")) : null,
+                scope, (int) optionalLong(item, "payloadVersion", 0),
+                optionalString(item, "eventHash"), optionalString(item, "hashVersion"), !item.containsKey("scopeType"));
     }
 
     private static AttributeValue claimPurposeItem(String purpose) {
@@ -94,12 +118,16 @@ public final class DynamoDbAuditMapper {
         return claimPurposeItem(value.s()).s();
     }
 
-    private static AttributeValue snapshotItem(AuditEventSnapshot snapshot) {
+    private static AttributeValue snapshotItem(AuditEventSnapshot snapshot, boolean legacyUserEncoding) {
         AuditEvent event = snapshot.event();
         Map<String, AttributeValue> fields = new HashMap<>();
         fields.put("version", n(snapshot.version()));
+        if (!legacyUserEncoding) {
+            fields.put("scopeType", s(event.scope().name()));
+            fields.put("payloadVersion", n(event.payloadVersion()));
+        }
         fields.put("eventId", s(event.eventId()));
-        fields.put("userId", s(event.userId()));
+        if (event.userId() != null) fields.put("userId", s(event.userId()));
         fields.put("sequence", n(event.sequence()));
         fields.put("eventType", s(event.eventType()));
         fields.put("severity", nullableString(event.severity()));
@@ -122,14 +150,19 @@ public final class DynamoDbAuditMapper {
     private static AuditEventSnapshot toSnapshot(AttributeValue value) {
         try {
             if (value == null || !value.hasM() || !value.equals(AttributeValue.builder().m(value.m()).build())
-                    || !value.m().keySet().equals(SNAPSHOT_FIELDS)) {
+                    || (!value.m().keySet().equals(SNAPSHOT_FIELDS) && !value.m().keySet().equals(SYSTEM_SNAPSHOT_FIELDS)
+                    && !value.m().keySet().equals(LEGACY_SNAPSHOT_FIELDS))) {
                 throw new IllegalArgumentException();
             }
             Map<String, AttributeValue> fields = value.m();
+            boolean legacy = fields.keySet().equals(LEGACY_SNAPSHOT_FIELDS);
+            AuditScope scope = legacy ? AuditScope.USER : AuditScope.valueOf(snapshotString(fields, "scopeType", false));
+            if ((scope == AuditScope.USER && !legacy && !fields.keySet().equals(SNAPSHOT_FIELDS))
+                    || (scope == AuditScope.SYSTEM && !fields.keySet().equals(SYSTEM_SNAPSHOT_FIELDS))) throw new IllegalArgumentException();
             int version = Math.toIntExact(snapshotLong(fields, "version"));
             if (version != AuditEventSnapshot.VERSION_1) throw new IllegalArgumentException();
             AuditEvent event = new AuditEvent(
-                    snapshotString(fields, "eventId", false), snapshotString(fields, "userId", false),
+                    snapshotString(fields, "eventId", false), scope == AuditScope.USER ? snapshotString(fields, "userId", false) : null,
                     snapshotLong(fields, "sequence"), snapshotString(fields, "eventType", false),
                     snapshotString(fields, "severity", true), snapshotString(fields, "actorType", true),
                     snapshotString(fields, "actorId", true), snapshotString(fields, "targetType", true),
@@ -138,7 +171,7 @@ public final class DynamoDbAuditMapper {
                     Instant.parse(snapshotString(fields, "timestamp", false)),
                     Math.toIntExact(snapshotLong(fields, "schemaVersion")),
                     snapshotString(fields, "payload", true), snapshotString(fields, "eventHash", true),
-                    snapshotString(fields, "hashVersion", true));
+                    snapshotString(fields, "hashVersion", true), scope, legacy ? 0 : Math.toIntExact(snapshotLong(fields, "payloadVersion")));
             return new AuditEventSnapshot(version, event);
         } catch (RuntimeException exception) {
             // Do not expose snapshot contents in error messages or infer a replacement.
@@ -166,23 +199,29 @@ public final class DynamoDbAuditMapper {
     }
 
     public static Map<String, AttributeValue> cursorItem(AuditDeliveryCursor cursor) {
-        Map<String, AttributeValue> item = new HashMap<>(DynamoDbAuditKeys.cursorKey(cursor.userId()));
+        Map<String, AttributeValue> item = new HashMap<>(DynamoDbAuditKeys.cursorKey(cursor.scope(), cursor.userId()));
         item.put("itemType", s("AUDIT_DELIVERY_CURSOR"));
-        item.put("userId", s(cursor.userId()));
+        item.put("scopeType", s(cursor.scope().name()));
+        if (cursor.userId() != null) item.put("userId", s(cursor.userId()));
         item.put("lastDeliveredSequence", n(cursor.lastDeliveredSequence()));
         item.put("version", n(cursor.version()));
         return item;
     }
 
     public static AuditDeliveryCursor toCursor(Map<String, AttributeValue> item) {
-        return new AuditDeliveryCursor(requiredUserId(item), requiredLong(item, "lastDeliveredSequence"), requiredLong(item, "version"));
+        AuditScope scope = readScope(item);
+        if (scope == AuditScope.SYSTEM && item.containsKey("userId")) throw new IllegalArgumentException("SYSTEM cursor must omit userId");
+        assertKey(item, DynamoDbAuditKeys.cursorKey(scope, scope == AuditScope.USER ? requiredUserId(item) : null));
+        return new AuditDeliveryCursor(scope == AuditScope.USER ? requiredUserId(item) : null,
+                requiredLong(item, "lastDeliveredSequence"), requiredLong(item, "version"), scope);
     }
 
     public static Map<String, AttributeValue> eventItem(AuditEvent event) {
-        Map<String, AttributeValue> item = new HashMap<>(DynamoDbAuditKeys.eventKey(event.userId(), event.timestamp(), event.eventId()));
+        Map<String, AttributeValue> item = new HashMap<>(DynamoDbAuditKeys.eventKey(event.scope(), event.userId(), event.timestamp(), event.eventId()));
         item.put("itemType", s("AUDIT_EVENT"));
+        item.put("scopeType", s(event.scope().name()));
         item.put("eventId", s(event.eventId()));
-        item.put("userId", s(event.userId()));
+        if (event.userId() != null) item.put("userId", s(event.userId()));
         item.put("sequence", n(event.sequence()));
         item.put("eventType", s(AuditEventType.fromValue(event.eventType()).name()));
         if (event.severity() != null) item.put("severity", s(event.severity()));
@@ -195,6 +234,7 @@ public final class DynamoDbAuditMapper {
         if (event.correlationId() != null) item.put("correlationId", s(event.correlationId()));
         item.put("timestamp", s(event.timestamp().toString()));
         item.put("schemaVersion", n(event.schemaVersion()));
+        if (event.payloadVersion() > 0) item.put("payloadVersion", n(event.payloadVersion()));
         if (event.payload() != null) item.put("payload", s(event.payload()));
         if (event.eventHash() != null) item.put("eventHash", s(event.eventHash()));
         if (event.hashVersion() != null) item.put("hashVersion", s(event.hashVersion()));
@@ -202,13 +242,33 @@ public final class DynamoDbAuditMapper {
     }
 
     public static AuditEvent toEvent(Map<String, AttributeValue> item) {
+        AuditScope scope = readScope(item);
+        String userId = scope == AuditScope.USER ? requiredUserId(item) : null;
+        if (scope == AuditScope.SYSTEM && item.containsKey("userId")) throw new IllegalArgumentException("SYSTEM event must omit userId");
+        assertKey(item, DynamoDbAuditKeys.eventKey(scope, userId, Instant.parse(requiredString(item, "timestamp")), requiredString(item, "eventId")));
         return new AuditEvent(
-                requiredString(item, "eventId"), requiredString(item, "userId"), requiredLong(item, "sequence"),
+                requiredString(item, "eventId"), userId, requiredLong(item, "sequence"),
                 AuditEventType.fromValue(requiredString(item, "eventType")).name(), optionalString(item, "severity"), optionalString(item, "actorType"),
                 optionalString(item, "actorId"), optionalString(item, "targetType"), optionalString(item, "targetId"),
                 optionalString(item, "operationId"), optionalString(item, "recoveryId"), optionalString(item, "correlationId"),
                 Instant.parse(requiredString(item, "timestamp")), Math.toIntExact(requiredLong(item, "schemaVersion")),
-                optionalString(item, "payload"), optionalString(item, "eventHash"), optionalString(item, "hashVersion"));
+                optionalString(item, "payload"), optionalString(item, "eventHash"), optionalString(item, "hashVersion"),
+                scope, (int) optionalLong(item, "payloadVersion", 0));
+    }
+
+    private static AuditScope readScope(Map<String, AttributeValue> item) {
+        AttributeValue value = item.get("scopeType");
+        if (value == null) {
+            if (requiredUserId(item) == null) throw new IllegalArgumentException("Legacy audit item requires userId");
+            return AuditScope.USER;
+        }
+        if (value.s() == null || !value.equals(s(value.s()))) throw new IllegalArgumentException("Invalid audit scope");
+        try { return AuditScope.valueOf(value.s()); }
+        catch (IllegalArgumentException exception) { throw new IllegalArgumentException("Invalid audit scope", exception); }
+    }
+    private static void assertKey(Map<String, AttributeValue> item, Map<String, AttributeValue> expected) {
+        if (!expected.get("pk").equals(item.get("pk")) || !expected.get("sk").equals(item.get("sk")))
+            throw new IllegalArgumentException("Audit item key does not match its scope and identity");
     }
 
     private static String requiredUserId(Map<String, AttributeValue> item) {

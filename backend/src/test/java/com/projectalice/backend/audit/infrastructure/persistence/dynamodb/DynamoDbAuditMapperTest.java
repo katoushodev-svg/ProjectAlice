@@ -3,11 +3,13 @@ package com.projectalice.backend.audit.infrastructure.persistence.dynamodb;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.projectalice.backend.audit.application.AuditEventHashV1;
+import com.projectalice.backend.audit.application.SystemAuditEventHashV1;
 import com.projectalice.backend.audit.domain.AuditDeliveryCursor;
 import com.projectalice.backend.audit.domain.AuditEvent;
 import com.projectalice.backend.audit.domain.AuditOutbox;
 import com.projectalice.backend.audit.domain.AuditOutboxStatus;
 import com.projectalice.backend.audit.domain.AuditSequence;
+import com.projectalice.backend.audit.domain.AuditScope;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
@@ -96,5 +98,72 @@ class DynamoDbAuditMapperTest {
         assertThrows(IllegalArgumentException.class,
                 () -> new AuditOutbox("event-1", "user-1", 1, "TYPE", "INFO", AT, 1,
                         " ", AuditOutboxStatus.PENDING, 0, null, null, 0, null, null, AT));
+    }
+
+    @Test
+    void systemScopeSequenceCursorEventAndOutboxUseDedicatedKeysAndRoundTripWithoutUserId() {
+        AuditSequence sequence = new AuditSequence(null, 1, 1, AuditScope.SYSTEM);
+        var sequenceItem = DynamoDbAuditMapper.sequenceItem(sequence);
+        assertEquals("SYSTEM#SECURITY#AUDIT#SEQUENCE", sequenceItem.get("pk").s());
+        assertFalse(sequenceItem.containsKey("userId"));
+        assertEquals(sequence, DynamoDbAuditMapper.toSequence(sequenceItem));
+
+        AuditEvent event = SystemAuditEventHashV1.withHash(new AuditEvent("system-event", null, 1,
+                "SECURITY_AUTHENTICATION_REJECTED", "INFO", null, null, null, null, null, null,
+                null, AT, 1, "{\"occurredAt\":\"2026-10-01T00:00:00.123000000Z\",\"reasonCode\":\"SECURITY_AUTHENTICATION_4010\"}",
+                null, null, AuditScope.SYSTEM, 1));
+        var eventItem = DynamoDbAuditMapper.eventItem(event);
+        assertEquals(Map.of("pk", DynamoDbAuditKeys.s("SYSTEM#SECURITY#AUDIT#EVENT#system-event"),
+                "sk", DynamoDbAuditKeys.s("EVENT")), Map.of("pk", eventItem.get("pk"), "sk", eventItem.get("sk")));
+        assertFalse(eventItem.containsKey("userId"));
+        assertEquals(event, DynamoDbAuditMapper.toEvent(eventItem));
+
+        AuditOutbox outbox = new AuditOutbox(event.eventId(), null, 1, event.eventType(), event.severity(), AT, 1,
+                event.payload(), AuditOutboxStatus.PENDING, 0, null, null, 0, null, null, AT,
+                new AuditOutbox.AuditEventSnapshot(1, event), "DELIVERY", AuditScope.SYSTEM, 1);
+        var item = DynamoDbAuditMapper.outboxItem(outbox);
+        assertEquals("SYSTEM#SEQ#00000000000000000001#system-event", item.get("sk").s());
+        assertFalse(item.containsKey("userId"));
+        assertEquals(SystemAuditEventHashV1.VERSION, item.get("hashVersion").s());
+        assertEquals(outbox, DynamoDbAuditMapper.toOutbox(item));
+        var cursor = new AuditDeliveryCursor(null, 1, 1, AuditScope.SYSTEM);
+        assertEquals("SYSTEM#SECURITY#AUDIT#DELIVERY", DynamoDbAuditMapper.cursorItem(cursor).get("pk").s());
+        assertEquals(cursor, DynamoDbAuditMapper.toCursor(DynamoDbAuditMapper.cursorItem(cursor)));
+    }
+
+    @Test
+    void systemScopeItemWithUserIdOrWrongKeyIsRejectedInsteadOfInferred() {
+        AuditEvent event = SystemAuditEventHashV1.withHash(new AuditEvent("system-event", null, 1,
+                "SECURITY_AUTHENTICATION_REJECTED", "INFO", null, null, null, null, null, null,
+                null, AT, 1, "{\"occurredAt\":\"2026-10-01T00:00:00.123000000Z\",\"reasonCode\":\"SECURITY_AUTHENTICATION_4010\"}",
+                null, null, AuditScope.SYSTEM, 1));
+        var item = new java.util.HashMap<>(DynamoDbAuditMapper.eventItem(event));
+        item.put("userId", DynamoDbAuditKeys.s("fabricated"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDbAuditMapper.toEvent(item));
+        item.remove("userId");
+        item.put("pk", DynamoDbAuditKeys.s("USER#fake#AUDIT#202610"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDbAuditMapper.toEvent(item));
+    }
+
+    @Test
+    void legacyUserOutboxSnapshotRoundTripsWithoutRewritingItsStoredShape() {
+        AuditEvent event = AuditEventHashV1.withHash(new AuditEvent("legacy", "user-legacy", 1,
+                "OPERATION_CREATED", "INFO", null, null, null, null, "op", null, "corr", AT, 1,
+                AuditEventHashV1.payloadV1("op", "corr"), null, null));
+        AuditOutbox current = new AuditOutbox(event.eventId(), event.userId(), 1, event.eventType(),
+                event.severity(), AT, 1, event.payload(), AuditOutboxStatus.PENDING, 0, null, null, 0,
+                null, null, AT, new AuditOutbox.AuditEventSnapshot(1, event), "DELIVERY");
+        Map<String, AttributeValue> stored = new java.util.HashMap<>(DynamoDbAuditMapper.outboxItem(current));
+        stored.remove("scopeType");
+        stored.remove("eventHash");
+        stored.remove("hashVersion");
+        Map<String, AttributeValue> snapshot = new java.util.HashMap<>(stored.get("eventSnapshot").m());
+        snapshot.remove("scopeType");
+        snapshot.remove("payloadVersion");
+        stored.put("eventSnapshot", AttributeValue.builder().m(snapshot).build());
+
+        AuditOutbox legacy = DynamoDbAuditMapper.toOutbox(stored);
+        assertTrue(legacy.legacyUserEncoding());
+        assertEquals(stored, DynamoDbAuditMapper.outboxItem(legacy));
     }
 }

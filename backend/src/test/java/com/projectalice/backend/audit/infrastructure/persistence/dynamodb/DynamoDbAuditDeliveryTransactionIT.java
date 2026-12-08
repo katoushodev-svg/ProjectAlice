@@ -3,6 +3,7 @@ package com.projectalice.backend.audit.infrastructure.persistence.dynamodb;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.projectalice.backend.audit.application.AuditEventHashV1;
+import com.projectalice.backend.audit.application.SystemAuditEventHashV1;
 import com.projectalice.backend.audit.application.AuditOutboxWorker;
 import com.projectalice.backend.audit.infrastructure.AuditOutboxStreamsConsumer;
 import com.projectalice.backend.audit.infrastructure.AuditOutboxStreamsRuntime;
@@ -13,6 +14,7 @@ import com.projectalice.backend.audit.domain.AuditEvent;
 import com.projectalice.backend.audit.domain.AuditOutbox;
 import com.projectalice.backend.audit.domain.AuditOutbox.AuditEventSnapshot;
 import com.projectalice.backend.audit.domain.AuditOutboxStatus;
+import com.projectalice.backend.audit.domain.AuditScope;
 import com.projectalice.backend.audit.infrastructure.AuditTableNames;
 import java.net.URI;
 import java.time.Duration;
@@ -92,6 +94,42 @@ class DynamoDbAuditDeliveryTransactionIT {
         assertEquals(NOW.toString(), saved.get("updatedAt").s());
         assertEquals(Long.toString(NOW.plusSeconds(7 * 86400).getEpochSecond()), saved.get("expiresAtEpochSeconds").n());
         assertEquals(DynamoDbAuditMapper.cursorItem(new AuditDeliveryCursor(f.outbox().userId(), 1, 1)), cursor(f));
+    }
+
+    @Test
+    void systemScopeSecurityOutboxSharesTransactionAndUsesDedicatedSequenceAndThreeActionDelivery() {
+        clearTables();
+        var factory = new DynamoDbAuditActionFactory(client, tables);
+        var securityStatePut = software.amazon.awssdk.services.dynamodb.model.Put.builder()
+                .tableName(tables.coordinationTableName())
+                .item(Map.of("pk", DynamoDbAuditKeys.s("TEST_SECURITY_STATE"), "sk", DynamoDbAuditKeys.s("ONE"),
+                        "value", DynamoDbAuditKeys.s("committed")))
+                .conditionExpression("attribute_not_exists(pk) AND attribute_not_exists(sk)").build();
+        var transaction = factory.securityTransaction(AuditScope.SYSTEM, null,
+                "SECURITY_AUTHENTICATION_REJECTED",
+                "{\"reasonCode\":\"SECURITY_AUTHENTICATION_4010\",\"occurredAt\":\"2026-11-29T12:00:00.000000000Z\"}",
+                NOW, List.of(TransactWriteItem.builder().put(securityStatePut).build()));
+        assertEquals(4, transaction.actions().size());
+        client.transactWriteItems(r -> r.transactItems(transaction.actions()));
+
+        assertEquals(1L, repository.findSystemSequence().orElseThrow().lastSequence());
+        assertEquals("committed", client.getItem(r -> r.tableName(tables.coordinationTableName())
+                .key(Map.of("pk", DynamoDbAuditKeys.s("TEST_SECURITY_STATE"), "sk", DynamoDbAuditKeys.s("ONE")))
+                .consistentRead(true)).item().get("value").s());
+        AuditOutbox outbox = repository.findSystemOutbox(1, transaction.event().eventId()).orElseThrow();
+        assertNull(outbox.userId());
+        assertEquals(AuditScope.SYSTEM, outbox.scope());
+        assertEquals(SystemAuditEventHashV1.VERSION, outbox.hashVersion());
+        assertEquals(SystemAuditEventHashV1.Verification.VALID, SystemAuditEventHashV1.verify(outbox.eventSnapshot().event()));
+
+        UUID workerId = UUID.randomUUID();
+        try (var worker = new AuditOutboxWorker(repository, tables, workerId, false)) {
+            assertEquals(1, worker.processAllShards(workerId.toString(), NOW.toEpochMilli()));
+        }
+        assertEquals(transaction.event(), repository.findSystemEvent(NOW, transaction.event().eventId()).orElseThrow());
+        assertEquals(1L, repository.findSystemCursor().orElseThrow().lastDeliveredSequence());
+        assertEquals(AuditOutboxStatus.COMPLETED,
+                repository.findSystemOutbox(1, transaction.event().eventId()).orElseThrow().status());
     }
 
     @Test

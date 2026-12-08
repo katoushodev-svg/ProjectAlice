@@ -4,12 +4,14 @@ import com.projectalice.backend.audit.application.port.AuditRepository;
 import com.projectalice.backend.audit.application.port.AuditRepository.OpaquePageCursor;
 import com.projectalice.backend.audit.application.port.AuditRepository.OutboxPage;
 import com.projectalice.backend.audit.application.AuditEventHashV1;
+import com.projectalice.backend.audit.application.AuditEventIntegrity;
 import com.projectalice.backend.audit.application.AuditBackoffPolicy;
 import com.projectalice.backend.audit.domain.AuditDeliveryCursor;
 import com.projectalice.backend.audit.domain.AuditEvent;
 import com.projectalice.backend.audit.domain.AuditOutbox;
 import com.projectalice.backend.audit.domain.AuditOutboxStatus;
 import com.projectalice.backend.audit.domain.AuditSequence;
+import com.projectalice.backend.audit.domain.AuditScope;
 import com.projectalice.backend.audit.infrastructure.AuditTableNames;
 import java.time.Instant;
 import java.util.HashMap;
@@ -47,7 +49,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
         Objects.requireNonNull(now, "now must not be null");
         final Optional<AuditOutbox> current;
         try {
-            current = findOutbox(claim.ref().userId(), claim.ref().sequence(), claim.ref().eventId());
+            current = findOutbox(claim.ref());
         } catch (IllegalArgumentException exception) {
             return persistHold(claim, "AUDIT_INTEGRITY_REVIEW_REQUIRED", now);
         } catch (SdkException exception) {
@@ -59,9 +61,9 @@ public final class DynamoDbAuditRepository implements AuditRepository {
             return persistHold(claim, "AUDIT_INTEGRITY_REVIEW_REQUIRED", now);
         }
         AuditEvent event = outbox.eventSnapshot().event();
-        AuditEventHashV1.Verification verification = AuditEventHashV1.verify(event);
-        if (verification != AuditEventHashV1.Verification.VALID) {
-            return verification == AuditEventHashV1.Verification.INVALID_EVENT
+        com.projectalice.backend.audit.application.SystemAuditEventHashV1.Verification verification = AuditEventIntegrity.verify(event);
+        if (verification != com.projectalice.backend.audit.application.SystemAuditEventHashV1.Verification.VALID) {
+            return verification == com.projectalice.backend.audit.application.SystemAuditEventHashV1.Verification.INVALID_EVENT
                     ? (markFailed(claim, "INVALID_EVENT", now) == UpdateOutcome.OUTCOME_UNKNOWN
                             ? UpdateOutcome.OUTCOME_UNKNOWN : UpdateOutcome.NOT_ELIGIBLE)
                     : persistHold(claim, "AUDIT_INTEGRITY_REVIEW_REQUIRED", now);
@@ -70,7 +72,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
         // strict agreement with the persisted Outbox before constructing any writes.
         AuditEvent roundTrip = DynamoDbAuditMapper.toEvent(DynamoDbAuditMapper.eventItem(event));
         if (!event.equals(roundTrip)) return persistHold(claim, "AUDIT_INTEGRITY_REVIEW_REQUIRED", now);
-        Optional<AuditDeliveryCursor> cursor = findCursor(outbox.userId());
+        Optional<AuditDeliveryCursor> cursor = findCursor(outbox.scope(), outbox.userId());
         long delivered = cursor.map(AuditDeliveryCursor::lastDeliveredSequence).orElse(0L);
         if (outbox.sequence() != delivered + 1) return UpdateOutcome.NOT_ELIGIBLE;
         final TransactWriteItemsRequest request;
@@ -203,7 +205,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
         values.put(":retryWait", DynamoDbAuditKeys.s(AuditOutboxStatus.RETRY_WAIT.name()));
         values.put(":error", DynamoDbAuditKeys.s(holdCode));
         values.put(":updated", DynamoDbAuditKeys.s(now.toString()));
-        return update(claim.ref(), names, values, identityCondition()
+        return update(claim.ref(), names, values, identityCondition(claim.ref())
                         + " AND #status = :processing AND #owner = :owner AND #epoch = :epoch"
                         + " AND #lease = :lease AND #lease > :now AND #purpose = :purpose",
                 "SET #status = :retryWait, #error = :error, #updated = :updated REMOVE #retryAt");
@@ -227,7 +229,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
         values.put(":failed", DynamoDbAuditKeys.s(AuditOutboxStatus.FAILED.name()));
         values.put(":error", DynamoDbAuditKeys.s(errorCode));
         values.put(":updated", DynamoDbAuditKeys.s(now.toString()));
-        return update(claim.ref(), names, values, identityCondition()
+        return update(claim.ref(), names, values, identityCondition(claim.ref())
                         + " AND #status = :processing AND #owner = :owner AND #epoch = :epoch"
                         + " AND #lease = :lease AND #lease > :now AND #purpose = :purpose",
                 "SET #status = :failed, #error = :error, #updated = :updated REMOVE #retryAt");
@@ -239,8 +241,15 @@ public final class DynamoDbAuditRepository implements AuditRepository {
 
     /** Strongly locate the predecessor without a GSI or table scan. */
     public Optional<AuditOutbox> findOutboxForSequence(String userId, long sequence) {
-        if (userId == null || userId.isBlank() || sequence < 1) throw new IllegalArgumentException("invalid outbox identity");
-        String prefix = "USER#" + DynamoDbAuditKeys.encodedUserId(userId) + "#SEQ#" + "%020d".formatted(sequence) + "#";
+        return findOutboxForSequence(AuditScope.USER, userId, sequence);
+    }
+    public Optional<AuditOutbox> findSystemOutboxForSequence(long sequence) {
+        return findOutboxForSequence(AuditScope.SYSTEM, null, sequence);
+    }
+    private Optional<AuditOutbox> findOutboxForSequence(AuditScope scope, String userId, long sequence) {
+        if (sequence < 1 || (scope == AuditScope.USER && (userId == null || userId.isBlank()))) throw new IllegalArgumentException("invalid outbox identity");
+        if (scope == AuditScope.SYSTEM && userId != null) throw new IllegalArgumentException("SYSTEM predecessor cannot have userId");
+        String prefix = (scope == AuditScope.USER ? "USER#" + DynamoDbAuditKeys.encodedUserId(userId) : "SYSTEM") + "#SEQ#" + "%020d".formatted(sequence) + "#";
         AuditOutbox match = null;
         for (int shard = 0; shard < 8; shard++) {
             var response = client.query(software.amazon.awssdk.services.dynamodb.model.QueryRequest.builder()
@@ -267,16 +276,14 @@ public final class DynamoDbAuditRepository implements AuditRepository {
         Objects.requireNonNull(claim, "claim must not be null");
         Objects.requireNonNull(now, "now must not be null");
         Map<String, String> names = new HashMap<>(Map.ofEntries(
-                Map.entry("#pk", "pk"), Map.entry("#sk", "sk"), Map.entry("#user", "userId"),
+                Map.entry("#pk", "pk"), Map.entry("#sk", "sk"), Map.entry("#user", "userId"), Map.entry("#scope", "scopeType"),
                 Map.entry("#sequence", "sequence"), Map.entry("#event", "eventId"),
                 Map.entry("#status", "status"), Map.entry("#owner", "claimOwnerId"),
                 Map.entry("#epoch", "claimEpoch"), Map.entry("#lease", "leaseExpiresAtEpochMillis"),
                 Map.entry("#purpose", "claimPurpose"), Map.entry("#error", "lastErrorCode"),
                 Map.entry("#retryAt", "nextRetryAtEpochMillis"), Map.entry("#updated", "updatedAt")));
-        Map<String, AttributeValue> values = new HashMap<>(Map.of(
-                ":user", DynamoDbAuditKeys.s(claim.ref().userId()),
-                ":sequence", DynamoDbAuditKeys.n(claim.ref().sequence()),
-                ":event", DynamoDbAuditKeys.s(claim.ref().eventId()),
+        Map<String, AttributeValue> values = baseValues(claim.ref());
+        values.putAll(Map.of(
                 ":processing", DynamoDbAuditKeys.s(AuditOutboxStatus.PROCESSING.name()),
                 ":owner", DynamoDbAuditKeys.s(claim.ownerId().toString()),
                 ":epoch", DynamoDbAuditKeys.n(claim.epoch()),
@@ -284,8 +291,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
                 ":now", DynamoDbAuditKeys.n(now.toEpochMilli()),
                 ":delivery", DynamoDbAuditKeys.s(ClaimPurpose.DELIVERY.name())));
         values.putAll(stateValues);
-        String condition = "attribute_exists(#pk) AND attribute_exists(#sk) AND #user = :user"
-                + " AND #sequence = :sequence AND #event = :event AND #status = :processing"
+        String condition = identityCondition(claim.ref()) + " AND #status = :processing"
                 + " AND #owner = :owner AND #epoch = :epoch AND #lease = :lease AND #lease > :now"
                 + " AND #purpose = :delivery";
         if (requireFiveAttempts) {
@@ -295,7 +301,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
         }
         try {
             client.updateItem(UpdateItemRequest.builder().tableName(tableNames.coordinationTableName())
-                    .key(DynamoDbAuditKeys.outboxKey(claim.ref().userId(), claim.ref().sequence(), claim.ref().eventId()))
+                    .key(DynamoDbAuditKeys.outboxKey(claim.ref().scope(), claim.ref().userId(), claim.ref().sequence(), claim.ref().eventId()))
                     .conditionExpression(condition).updateExpression(update)
                     .expressionAttributeNames(names).expressionAttributeValues(values).build());
             return UpdateOutcome.APPLIED;
@@ -312,9 +318,13 @@ public final class DynamoDbAuditRepository implements AuditRepository {
 
     @Override
     public Optional<AuditSequence> findSequence(String userId) {
+        return findSequence(AuditScope.USER, userId);
+    }
+    public Optional<AuditSequence> findSystemSequence() { return findSequence(AuditScope.SYSTEM, null); }
+    private Optional<AuditSequence> findSequence(AuditScope scope, String userId) {
         var response = client.getItem(GetItemRequest.builder()
                 .tableName(tableNames.coordinationTableName())
-                .key(DynamoDbAuditKeys.sequenceKey(userId))
+                .key(DynamoDbAuditKeys.sequenceKey(scope, userId))
                 .consistentRead(true)
                 .build());
         return response.item().isEmpty() ? Optional.empty()
@@ -323,9 +333,15 @@ public final class DynamoDbAuditRepository implements AuditRepository {
 
     @Override
     public Optional<AuditOutbox> findOutbox(String userId, long sequence, String eventId) {
+        return findOutbox(new OutboxRef(userId, sequence, eventId));
+    }
+    public Optional<AuditOutbox> findSystemOutbox(long sequence, String eventId) {
+        return findOutbox(new OutboxRef(null, sequence, eventId, AuditScope.SYSTEM));
+    }
+    private Optional<AuditOutbox> findOutbox(OutboxRef ref) {
         var response = client.getItem(GetItemRequest.builder()
                 .tableName(tableNames.coordinationTableName())
-                .key(DynamoDbAuditKeys.outboxKey(userId, sequence, eventId))
+                .key(DynamoDbAuditKeys.outboxKey(ref.scope(), ref.userId(), ref.sequence(), ref.eventId()))
                 .consistentRead(true)
                 .build());
         return response.item().isEmpty() ? Optional.empty()
@@ -334,9 +350,13 @@ public final class DynamoDbAuditRepository implements AuditRepository {
 
     @Override
     public Optional<AuditDeliveryCursor> findCursor(String userId) {
+        return findCursor(AuditScope.USER, userId);
+    }
+    public Optional<AuditDeliveryCursor> findSystemCursor() { return findCursor(AuditScope.SYSTEM, null); }
+    private Optional<AuditDeliveryCursor> findCursor(AuditScope scope, String userId) {
         var response = client.getItem(GetItemRequest.builder()
                 .tableName(tableNames.coordinationTableName())
-                .key(DynamoDbAuditKeys.cursorKey(userId))
+                .key(DynamoDbAuditKeys.cursorKey(scope, userId))
                 .consistentRead(true)
                 .build());
         return response.item().isEmpty() ? Optional.empty()
@@ -345,9 +365,15 @@ public final class DynamoDbAuditRepository implements AuditRepository {
 
     @Override
     public Optional<AuditEvent> findEvent(String userId, java.time.Instant timestamp, String eventId) {
+        return findEvent(AuditScope.USER, userId, timestamp, eventId);
+    }
+    public Optional<AuditEvent> findSystemEvent(java.time.Instant timestamp, String eventId) {
+        return findEvent(AuditScope.SYSTEM, null, timestamp, eventId);
+    }
+    private Optional<AuditEvent> findEvent(AuditScope scope, String userId, java.time.Instant timestamp, String eventId) {
         var response = client.getItem(GetItemRequest.builder()
                 .tableName(tableNames.eventTableName())
-                .key(DynamoDbAuditKeys.eventKey(userId, timestamp, eventId))
+                .key(DynamoDbAuditKeys.eventKey(scope, userId, timestamp, eventId))
                 .consistentRead(true)
                 .build());
         return response.item().isEmpty() ? Optional.empty()
@@ -356,8 +382,8 @@ public final class DynamoDbAuditRepository implements AuditRepository {
 
     @Override
     public boolean saveEventIfAbsent(AuditEvent event) {
-        if (AuditEventHashV1.verify(event) != AuditEventHashV1.Verification.VALID) {
-            throw new IllegalArgumentException("Only a Hash V1 verified Audit Event can be saved");
+        if (AuditEventIntegrity.verify(event) != com.projectalice.backend.audit.application.SystemAuditEventHashV1.Verification.VALID) {
+            throw new IllegalArgumentException("Only an integrity-verified Audit Event can be saved");
         }
         Put put = Put.builder()
                 .tableName(tableNames.eventTableName())
@@ -478,7 +504,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
                                 || !claim.ownerId().toString().equals(outbox.claimOwnerId())
                                 || !ClaimPurpose.RECONCILIATION.name().equals(outbox.claimPurpose())
                                 || outbox.eventSnapshot() == null
-                                || AuditEventHashV1.verify(outbox.eventSnapshot().event()) != AuditEventHashV1.Verification.VALID
+                                || AuditEventIntegrity.verify(outbox.eventSnapshot().event()) != com.projectalice.backend.audit.application.SystemAuditEventHashV1.Verification.VALID
                                 || cursorSequence != previousSequence) {
                         return notEligible();
                 }
@@ -499,7 +525,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
                 values.put(":delivery", DynamoDbAuditKeys.s(ClaimPurpose.DELIVERY.name()));
                 values.put(":updated", DynamoDbAuditKeys.s(now.toString()));
                 UpdateOutcome outcome = update(ref, names, values,
-                                identityCondition() + " AND #status = :processing AND #owner = :owner AND #epoch = :epoch"
+                                identityCondition(claim.ref()) + " AND #status = :processing AND #owner = :owner AND #epoch = :epoch"
                                                 + " AND #lease = :lease AND #lease > :now AND #purpose = :reconciliation",
                                 "SET #purpose = :delivery, #updated = :updated");
                 return new UpdateResult<>(outcome, outcome == UpdateOutcome.APPLIED
@@ -532,12 +558,12 @@ public final class DynamoDbAuditRepository implements AuditRepository {
                         boolean retry, boolean reconciliation) {
                 long epoch = Math.addExact(observed.claimEpoch(), 1);
                 Instant lease = newLease(now);
-                OutboxRef ref = new OutboxRef(observed.userId(), observed.sequence(), observed.eventId());
+                OutboxRef ref = new OutboxRef(observed.userId(), observed.sequence(), observed.eventId(), observed.scope());
                 Map<String, AttributeValue> item;
                 try {
                         item = client.getItem(GetItemRequest.builder()
                                         .tableName(tableNames.coordinationTableName())
-                                        .key(DynamoDbAuditKeys.outboxKey(ref.userId(), ref.sequence(), ref.eventId()))
+                                        .key(DynamoDbAuditKeys.outboxKey(ref.scope(), ref.userId(), ref.sequence(), ref.eventId()))
                                         .consistentRead(true).build()).item();
                 } catch (SdkException exception) {
                         return new UpdateResult<>(UpdateOutcome.OUTCOME_UNKNOWN, null);
@@ -573,7 +599,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
                 values.put(":updated", DynamoDbAuditKeys.s(now.toString()));
                 values.put(":purpose", DynamoDbAuditKeys.s((reconciliation
                                 ? ClaimPurpose.RECONCILIATION : ClaimPurpose.DELIVERY).name()));
-                String condition = identityCondition() + " AND #status = :status AND #epoch = :oldEpoch"
+                String condition = identityCondition(ref) + " AND #status = :status AND #epoch = :oldEpoch"
                                 + " AND #attempt = :attempt"
                                 + observedStringCondition("#owner", ":oldOwner", observed.claimOwnerId(), values)
                                 + observedTimeCondition("#lease", ":oldLease", observed.leaseExpiresAt(), values)
@@ -629,7 +655,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
                 values.put(":lease", DynamoDbAuditKeys.n(lease.toEpochMilli()));
                 values.put(":updated", DynamoDbAuditKeys.s(now.toString()));
                 values.put(":purpose", DynamoDbAuditKeys.s(purpose.name()));
-                return update(ref, names, values, identityCondition()
+                return update(ref, names, values, identityCondition(ref)
                                                 + " AND #status = :processing AND #owner = :owner AND #epoch = :epoch"
                                                 + " AND #lease = :oldLease AND #lease > :now AND #purpose = :purpose",
                                 "SET #lease = :lease, #updated = :updated");
@@ -639,7 +665,7 @@ public final class DynamoDbAuditRepository implements AuditRepository {
                         Map<String, AttributeValue> values, String condition, String update) {
                 UpdateItemRequest request = UpdateItemRequest.builder()
                                 .tableName(tableNames.coordinationTableName())
-                                .key(DynamoDbAuditKeys.outboxKey(ref.userId(), ref.sequence(), ref.eventId()))
+                                .key(DynamoDbAuditKeys.outboxKey(ref.scope(), ref.userId(), ref.sequence(), ref.eventId()))
                                 .conditionExpression(condition).updateExpression(update)
                                 .expressionAttributeNames(names).expressionAttributeValues(values).build();
                 try {
@@ -662,17 +688,24 @@ public final class DynamoDbAuditRepository implements AuditRepository {
         }
 
         private static Map<String, String> baseNames() {
-                return new HashMap<>(Map.of("#pk", "pk", "#sk", "sk", "#user", "userId",
+                return new HashMap<>(Map.of("#pk", "pk", "#sk", "sk", "#user", "userId", "#scope", "scopeType",
                                 "#sequence", "sequence", "#event", "eventId"));
         }
 
         private static Map<String, AttributeValue> baseValues(OutboxRef ref) {
-                return new HashMap<>(Map.of(":user", DynamoDbAuditKeys.s(ref.userId()),
-                                ":sequence", DynamoDbAuditKeys.n(ref.sequence()), ":event", DynamoDbAuditKeys.s(ref.eventId())));
+                Map<String, AttributeValue> values = new HashMap<>();
+                values.put(":scope", DynamoDbAuditKeys.s(ref.scope().name()));
+                values.put(":sequence", DynamoDbAuditKeys.n(ref.sequence()));
+                values.put(":event", DynamoDbAuditKeys.s(ref.eventId()));
+                if (ref.userId() != null) values.put(":user", DynamoDbAuditKeys.s(ref.userId()));
+                return values;
         }
 
-        private static String identityCondition() {
-                return "attribute_exists(#pk) AND attribute_exists(#sk) AND #user = :user"
+        private static String identityCondition(OutboxRef ref) {
+                String scopeCondition = ref.scope() == AuditScope.USER
+                        ? "(attribute_not_exists(#scope) OR #scope = :scope) AND #user = :user"
+                        : "#scope = :scope AND attribute_not_exists(#user)";
+                return "attribute_exists(#pk) AND attribute_exists(#sk) AND " + scopeCondition
                                 + " AND #sequence = :sequence AND #event = :event";
         }
 
@@ -695,13 +728,14 @@ public final class DynamoDbAuditRepository implements AuditRepository {
                 Objects.requireNonNull(workerId, "workerId must not be null");
                 Objects.requireNonNull(now, "now must not be null");
                 if (observed.claimEpoch() < 0) throw new IllegalArgumentException("negative claim epoch");
-                requireRef(new OutboxRef(observed.userId(), observed.sequence(), observed.eventId()));
+                requireRef(new OutboxRef(observed.userId(), observed.sequence(), observed.eventId(), observed.scope()));
         }
 
         private static void requireRef(OutboxRef ref) {
                 Objects.requireNonNull(ref, "ref must not be null");
-                if (ref.userId() == null || ref.userId().isBlank() || ref.eventId() == null
-                                || ref.eventId().isBlank() || ref.sequence() < 1) {
+                if (ref.scope() == null || (ref.scope() == AuditScope.USER && (ref.userId() == null || ref.userId().isBlank()))
+                                || (ref.scope() == AuditScope.SYSTEM && ref.userId() != null)
+                                || ref.eventId() == null || ref.eventId().isBlank() || ref.sequence() < 1) {
                         throw new IllegalArgumentException("invalid outbox reference");
                 }
         }

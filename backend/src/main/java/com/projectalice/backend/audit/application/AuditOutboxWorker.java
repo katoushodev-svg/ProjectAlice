@@ -124,9 +124,9 @@ public final class AuditOutboxWorker implements AutoCloseable {
             return hold(claim.value(), "AUDIT_INTEGRITY_REVIEW_REQUIRED", now);
         }
         AuditEvent event = candidate.eventSnapshot().event();
-        AuditEventHashV1.Verification verification = AuditEventHashV1.verify(event);
-        if (verification != AuditEventHashV1.Verification.VALID) {
-            if (verification == AuditEventHashV1.Verification.INVALID_EVENT) {
+        SystemAuditEventHashV1.Verification verification = AuditEventIntegrity.verify(event);
+        if (verification != SystemAuditEventHashV1.Verification.VALID) {
+            if (verification == SystemAuditEventHashV1.Verification.INVALID_EVENT) {
                 UpdateOutcome outcome = repository.markFailed(claim.value(), "INVALID_EVENT", now);
                 return outcome == UpdateOutcome.OUTCOME_UNKNOWN ? outcome : UpdateOutcome.NOT_ELIGIBLE;
             }
@@ -170,12 +170,13 @@ public final class AuditOutboxWorker implements AutoCloseable {
         if (snapshot.event().isPresent()) {
             AuditEvent actual = snapshot.event().get();
             if (!expected.equals(actual) || !expected.eventId().equals(current.eventId())
-                    || !expected.userId().equals(current.userId()) || expected.sequence() != current.sequence()) {
+                    || !Objects.equals(expected.userId(), current.userId()) || expected.scope() != current.scope()
+                    || expected.sequence() != current.sequence()) {
                 return reconciliationStateResult(repository.holdReconciliation(
                         fenced, "AUDIT_INTEGRITY_REVIEW_REQUIRED", now));
             }
-            var verification = AuditEventHashV1.verify(actual);
-            if (verification == AuditEventHashV1.Verification.INVALID_EVENT) {
+            var verification = AuditEventIntegrity.verify(actual);
+            if (verification == SystemAuditEventHashV1.Verification.INVALID_EVENT) {
                 return reconciliationStateResult(repository.markFailedReconciliation(fenced, "INVALID_EVENT", now));
             }
             return reconciliationStateResult(repository.holdReconciliation(
@@ -186,7 +187,9 @@ public final class AuditOutboxWorker implements AutoCloseable {
         if (cursorSequence < current.sequence() - 1L) {
             final java.util.Optional<AuditOutbox> predecessor;
             try {
-                predecessor = repository.findOutboxForSequence(current.userId(), current.sequence() - 1L);
+                predecessor = current.scope() == com.projectalice.backend.audit.domain.AuditScope.SYSTEM
+                        ? repository.findSystemOutboxForSequence(current.sequence() - 1L)
+                        : repository.findOutboxForSequence(current.userId(), current.sequence() - 1L);
             } catch (software.amazon.awssdk.core.exception.SdkException | IllegalStateException | IllegalArgumentException exception) {
                 return reconciliationStateResult(repository.holdReconciliation(
                         fenced, "AUDIT_TRANSACTION_RESULT_UNKNOWN", now));
@@ -202,7 +205,7 @@ public final class AuditOutboxWorker implements AutoCloseable {
             return reconciliationStateResult(repository.holdReconciliation(
                     fenced, "AUDIT_INTEGRITY_REVIEW_REQUIRED", now));
         }
-        if (AuditEventHashV1.verify(expected) != AuditEventHashV1.Verification.VALID) {
+        if (AuditEventIntegrity.verify(expected) != SystemAuditEventHashV1.Verification.VALID) {
             return reconciliationStateResult(repository.holdReconciliation(
                     fenced, "AUDIT_INTEGRITY_REVIEW_REQUIRED", now));
         }

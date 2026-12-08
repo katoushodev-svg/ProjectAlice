@@ -49,9 +49,9 @@ public final class DynamoDbAuditReconciliationReader {
         Objects.requireNonNull(timestamp, "timestamp");
         TransactGetItemsRequest request = TransactGetItemsRequest.builder()
                 .transactItems(
-                        get(tables.eventTableName(), DynamoDbAuditKeys.eventKey(ref.userId(), timestamp, ref.eventId())),
-                        get(tables.coordinationTableName(), DynamoDbAuditKeys.outboxKey(ref.userId(), ref.sequence(), ref.eventId())),
-                        get(tables.coordinationTableName(), DynamoDbAuditKeys.cursorKey(ref.userId())))
+                        get(tables.eventTableName(), DynamoDbAuditKeys.eventKey(ref.scope(), ref.userId(), timestamp, ref.eventId())),
+                        get(tables.coordinationTableName(), DynamoDbAuditKeys.outboxKey(ref.scope(), ref.userId(), ref.sequence(), ref.eventId())),
+                        get(tables.coordinationTableName(), DynamoDbAuditKeys.cursorKey(ref.scope(), ref.userId())))
                 .build();
         TransactGetItemsResponse response = client.transactGetItems(request);
         if (response == null || !response.hasResponses() || response.responses().size() != 3) {

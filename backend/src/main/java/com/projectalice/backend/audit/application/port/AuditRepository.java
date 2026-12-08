@@ -4,6 +4,7 @@ import com.projectalice.backend.audit.domain.AuditDeliveryCursor;
 import com.projectalice.backend.audit.domain.AuditEvent;
 import com.projectalice.backend.audit.domain.AuditOutbox;
 import com.projectalice.backend.audit.domain.AuditSequence;
+import com.projectalice.backend.audit.domain.AuditScope;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -21,7 +22,14 @@ public interface AuditRepository {
 
     OutboxPage pageOutboxShard(int shard, int limit, OpaquePageCursor cursor);
 
-    record OutboxRef(String userId, long sequence, String eventId) {}
+    record OutboxRef(String userId, long sequence, String eventId, AuditScope scope) {
+        public OutboxRef(String userId, long sequence, String eventId) { this(userId, sequence, eventId, AuditScope.USER); }
+        public OutboxRef {
+            if (scope == null || (scope == AuditScope.USER && (userId == null || userId.isBlank()))
+                    || (scope == AuditScope.SYSTEM && userId != null) || sequence < 1 || eventId == null || eventId.isBlank())
+                throw new IllegalArgumentException("invalid audit outbox reference");
+        }
+    }
 
     enum ClaimPurpose { DELIVERY, RECONCILIATION }
 
