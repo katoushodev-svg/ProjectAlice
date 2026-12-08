@@ -9,7 +9,11 @@ import com.projectalice.backend.operation.domain.OperationId;
 import com.projectalice.backend.audit.infrastructure.persistence.dynamodb.DynamoDbAuditActionFactory;
 import com.projectalice.backend.recovery.domain.DistributedLockLease;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -23,6 +27,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
 import software.amazon.awssdk.services.dynamodb.model.Update;
+import software.amazon.awssdk.core.SdkBytes;
 
 public final class DynamoDbOperationRepository implements OperationRepository {
     private static final long RENEW_INTERVAL_MILLIS = 20_000L;
@@ -40,6 +45,39 @@ public final class DynamoDbOperationRepository implements OperationRepository {
     @Override
     public CreateResult create(OperationChange initial, String rawIdempotencyKey,
                                String digest, DistributedLockLease lease, Instant now) {
+        return createInternal(initial, rawIdempotencyKey, digest, null, lease, now);
+    }
+
+    @Override
+    public CreateResult create(OperationChange initial, String canonicalIdempotencyKey, String digest,
+                               BindingMetadata metadata, DistributedLockLease lease, Instant now) {
+        return createInternal(initial, canonicalIdempotencyKey, digest,
+                java.util.Objects.requireNonNull(metadata, "metadata must not be null"), lease, now);
+    }
+
+    @Override
+    public Optional<BindingSnapshot> findBinding(String userId, String canonicalIdempotencyKey) {
+        String hash = keyHash(canonicalIdempotencyKey);
+        Optional<Map<String, AttributeValue>> found = strongBinding(bindingKey(userId, hash));
+        if (found.isEmpty()) return Optional.empty();
+        Map<String, AttributeValue> item = found.get();
+        requireCurrentBindingFormat(item);
+        AttributeValue expiry = item.get("expiresAt");
+        if (expiry == null || expiry.s() == null) throw new LegacyBindingConflictException();
+        try {
+            return Optional.of(new BindingSnapshot(requiredString(item, "operationId"),
+                    requiredString(item, "operationType"), requiredString(item, "requestDigest"),
+                    Integer.parseInt(requiredNumber(item, "requestSchemaVersion")),
+                    Integer.parseInt(requiredNumber(item, "digestVersion")), requiredString(item, "secretVersion"),
+                    Instant.parse(expiry.s()), "true".equals(nullableString(item, "cleanupComplete"))));
+        } catch (RuntimeException malformed) {
+            if (malformed instanceof LegacyBindingConflictException) throw malformed;
+            throw new LegacyBindingConflictException();
+        }
+    }
+
+    private CreateResult createInternal(OperationChange initial, String rawIdempotencyKey,
+                               String digest, BindingMetadata metadata, DistributedLockLease lease, Instant now) {
         Operation operation = initial.operation();
         String hash = keyHash(rawIdempotencyKey);
         Map<String, AttributeValue> bindingKey = bindingKey(operation.userId(), hash);
@@ -47,19 +85,19 @@ public final class DynamoDbOperationRepository implements OperationRepository {
         Optional<Map<String, AttributeValue>> existing = strongBinding(bindingKey);
         if (existing.isPresent()) {
             Map<String, AttributeValue> item = existing.get();
-            if (!digest.equals(nullableString(item, "requestDigest"))) throw new IdempotencyConflictException("Idempotency digest conflict");
+            if (metadata != null) requireCurrentBindingFormat(item);
             if ("true".equals(nullableString(item, "cleanupComplete"))) {
-                // Cleanup binding reuse is handled as a conditional replacement below.
                 if (!reusableBinding(item, now)) throw new IdempotencyConflictException("Cleanup is not complete");
-                return replaceBinding(initial, item, digest, lease, now);
+                return replaceBinding(initial, item, digest, metadata, lease, now);
             }
+            if (!sameRequest(item, operation, digest, metadata)) throw new IdempotencyConflictException("Idempotency request conflict");
             String operationId = requiredString(item, "operationId");
             return find(new OperationId(operationId), operation.userId())
                     .map(found -> new CreateResult(found, true))
                     .orElseThrow(() -> new IllegalStateException("Idempotency binding points to missing operation"));
         }
 
-        Map<String, AttributeValue> binding = bindingItem(operation, hash, digest, false);
+        Map<String, AttributeValue> binding = bindingItem(operation, hash, digest, metadata, false);
         Put bindingPut = Put.builder().tableName(tableName).item(binding)
                 .conditionExpression("attribute_not_exists(pk) AND attribute_not_exists(sk)")
                 .build();
@@ -86,8 +124,9 @@ public final class DynamoDbOperationRepository implements OperationRepository {
         } catch (TransactionCanceledException conflict) {
             Optional<Map<String, AttributeValue>> winner = strongBinding(bindingKey(operation.userId(), hash));
             if (winner.isPresent()) {
-                if (!digest.equals(nullableString(winner.get(), "requestDigest"))) {
-                    throw new IdempotencyConflictException("Idempotency digest conflict");
+                if (metadata != null) requireCurrentBindingFormat(winner.get());
+                if (!sameRequest(winner.get(), operation, digest, metadata)) {
+                    throw new IdempotencyConflictException("Idempotency request conflict");
                 }
                 return find(new OperationId(requiredString(winner.get(), "operationId")), operation.userId())
                         .map(found -> new CreateResult(found, true))
@@ -124,7 +163,8 @@ public final class DynamoDbOperationRepository implements OperationRepository {
                     lockCheck(lease, now),
                     TransactWriteItem.builder().put(operationPut).build(),
                     TransactWriteItem.builder().put(Put.builder().tableName(tableName)
-                            .item(DynamoDbOperationMapper.toHistoryItem(change.history(), operation.userId(), updated)).build()).build(),
+                            .item(DynamoDbOperationMapper.toHistoryItem(change.history(), operation.userId(), updated))
+                            .conditionExpression("attribute_not_exists(pk) AND attribute_not_exists(sk)").build()).build(),
                     TransactWriteItem.builder().delete(Delete.builder().tableName(tableName)
                             .key(pendingKey(operation.userId(), operation.operationId().value(), operation.createdAt()))
                             .conditionExpression("attribute_exists(pk) AND attribute_exists(sk)").build()).build(),
@@ -149,8 +189,19 @@ public final class DynamoDbOperationRepository implements OperationRepository {
     @Override
     public OperationChange persistChange(Operation operationBefore, OperationChange change,
                                          DistributedLockLease lease, Instant now) {
+        return persistChange(operationBefore, change, lease, now, List.of());
+    }
+
+    @Override
+    public OperationChange persistChange(Operation operationBefore, OperationChange change,
+                                         DistributedLockLease lease, Instant now,
+                                         List<TransactWriteItem> additionalActions) {
         Operation before = operationBefore;
         Operation after = change.operation();
+        List<TransactWriteItem> extras = List.copyOf(java.util.Objects.requireNonNull(additionalActions));
+        if (!extras.isEmpty() && (!after.status().isTerminal(after.failureType())
+                || !"MEMORY_EXPORT".equals(after.operationType())))
+            throw new IllegalArgumentException("additional terminal actions are only supported for terminal MEMORY_EXPORT changes");
         Put operationPut = Put.builder().tableName(tableName)
                 .item(DynamoDbOperationMapper.toOperationItem(after))
                 .conditionExpression("#itemType = :operationType AND #status = :beforeStatus AND #version = :expected")
@@ -163,14 +214,16 @@ public final class DynamoDbOperationRepository implements OperationRepository {
         actions.add(lockCheck(lease, now));
         actions.add(TransactWriteItem.builder().put(operationPut).build());
         actions.add(TransactWriteItem.builder().put(Put.builder().tableName(tableName)
-                .item(DynamoDbOperationMapper.toHistoryItem(change.history(), after.userId(), after)).build()).build());
+                .item(DynamoDbOperationMapper.toHistoryItem(change.history(), after.userId(), after))
+                .conditionExpression("attribute_not_exists(pk) AND attribute_not_exists(sk)").build()).build());
+        actions.addAll(extras);
         if (change.history().fromStatus() == com.projectalice.backend.operation.domain.OperationStatus.PENDING
                 && change.history().toStatus() == com.projectalice.backend.operation.domain.OperationStatus.CANCELLED) {
             actions.add(TransactWriteItem.builder().delete(Delete.builder().tableName(tableName)
                     .key(pendingKey(after.userId(), after.operationId().value(), after.createdAt()))
                     .conditionExpression("attribute_exists(pk) AND attribute_exists(sk)").build()).build());
         }
-        if (actions.size() > 9) throw new IllegalStateException("Operation transaction exceeds TXL ledger");
+        if (actions.size() > 100) throw new IllegalStateException("Operation transaction exceeds DynamoDB transaction limit");
         try {
             client.transactWriteItems(TransactWriteItemsRequest.builder().transactItems(actions).build());
             return change;
@@ -180,19 +233,33 @@ public final class DynamoDbOperationRepository implements OperationRepository {
     }
 
     private CreateResult replaceBinding(OperationChange initial, Map<String, AttributeValue> old,
-                                        String digest, DistributedLockLease lease, Instant now) {
+                                        String digest, BindingMetadata metadata, DistributedLockLease lease, Instant now) {
         Operation operation = initial.operation();
         // Cleanup reuse is a protected Update that removes old TTL attributes and updates only binding fields.
-        String hash = requiredString(old, "keyHash");
+        AttributeValue storedHash = old.get("keyHash");
+        String hash = storedHash != null && storedHash.b() != null
+                ? HexFormat.of().formatHex(storedHash.b().asByteArray()) : requiredString(old, "keyHash");
+        Map<String, String> names = new HashMap<>(Map.of("#operationId", "operationId", "#operationType", "operationType",
+                "#requestDigest", "requestDigest", "#cleanupComplete", "cleanupComplete",
+                "#cleanupCompletedAt", "cleanupCompletedAt",
+                "#expiresAtEpochSeconds", "expiresAtEpochSeconds", "#ttl", "ttl"));
+        Map<String, AttributeValue> values = new HashMap<>(Map.of(":operationId", s(operation.operationId().value()),
+                ":operationType", s(operation.operationType()), ":digest", s(digest),
+                ":false", s("false"), ":true", s("true"), ":now", n(now.getEpochSecond())));
+        String set = "SET #operationId = :operationId, #operationType = :operationType, #requestDigest = :digest, #cleanupComplete = :false";
+        if (metadata != null) {
+            names.put("#requestSchemaVersion", "requestSchemaVersion"); names.put("#digestVersion", "digestVersion");
+            names.put("#secretVersion", "secretVersion"); names.put("#keyHash", "keyHash"); names.put("#expiresAt", "expiresAt");
+            values.put(":requestSchemaVersion", n(metadata.requestSchemaVersion())); values.put(":digestVersion", n(metadata.digestVersion()));
+            values.put(":secretVersion", s(metadata.secretVersion())); values.put(":keyHash", AttributeValue.builder()
+                    .b(SdkBytes.fromByteArray(HexFormat.of().parseHex(hash))).build());
+            values.put(":expiresAt", s(operation.createdAt().plus(90, ChronoUnit.DAYS).toString()));
+            set += ", #requestSchemaVersion = :requestSchemaVersion, #digestVersion = :digestVersion, #secretVersion = :secretVersion, #keyHash = :keyHash, #expiresAt = :expiresAt";
+        }
         Update update = Update.builder().tableName(tableName).key(bindingKey(operation.userId(), hash))
-                .updateExpression("SET #operationId = :operationId, #requestDigest = :digest, "
-                        + "#cleanupComplete = :false REMOVE #ttl")
+                .updateExpression(set + " REMOVE #ttl, #expiresAtEpochSeconds, #cleanupCompletedAt")
                 .conditionExpression("#cleanupComplete = :true AND #expiresAtEpochSeconds <= :now")
-                .expressionAttributeNames(Map.of("#operationId", "operationId", "#requestDigest", "requestDigest",
-                        "#cleanupComplete", "cleanupComplete", "#expiresAtEpochSeconds", "expiresAtEpochSeconds", "#ttl", "ttl"))
-                .expressionAttributeValues(Map.of(":operationId", s(operation.operationId().value()),
-                        ":digest", s(digest), ":false", s("false"), ":true", s("true"),
-                        ":now", n(now.getEpochSecond()))).build();
+                .expressionAttributeNames(names).expressionAttributeValues(values).build();
 
         try {
             java.util.ArrayList<TransactWriteItem> actions = new java.util.ArrayList<>(java.util.List.of(
@@ -215,8 +282,9 @@ public final class DynamoDbOperationRepository implements OperationRepository {
         } catch (TransactionCanceledException conflict) {
             Optional<Map<String, AttributeValue>> winner = strongBinding(bindingKey(operation.userId(), hash));
             if (winner.isPresent()) {
-                if (!digest.equals(nullableString(winner.get(), "requestDigest"))) {
-                    throw new IdempotencyConflictException("Idempotency digest conflict");
+                if (metadata != null) requireCurrentBindingFormat(winner.get());
+                if (!sameRequest(winner.get(), operation, digest, metadata)) {
+                    throw new IdempotencyConflictException("Idempotency request conflict");
                 }
                 return find(new OperationId(requiredString(winner.get(), "operationId")), operation.userId())
                         .map(found -> new CreateResult(found, true))
@@ -237,11 +305,44 @@ public final class DynamoDbOperationRepository implements OperationRepository {
         return Long.parseLong(ttlAttribute.n()) <= now.getEpochSecond();
     }
 
-    private Map<String, AttributeValue> bindingItem(Operation operation, String hash, String digest, boolean cleanupComplete) {
+    private boolean sameRequest(Map<String, AttributeValue> binding, Operation operation, String digest, BindingMetadata metadata) {
+        String previous = nullableString(binding, "requestDigest");
+        boolean digestMatches = previous != null && MessageDigest.isEqual(
+                digest.getBytes(StandardCharsets.US_ASCII), previous.getBytes(StandardCharsets.US_ASCII));
+        if (!digestMatches || !operation.operationType().equals(nullableString(binding, "operationType"))) return false;
+        if (metadata == null) return true;
+        return numberEquals(binding.get("requestSchemaVersion"), metadata.requestSchemaVersion())
+                && numberEquals(binding.get("digestVersion"), metadata.digestVersion())
+                && metadata.secretVersion().equals(nullableString(binding, "secretVersion"));
+    }
+
+    private static boolean numberEquals(AttributeValue value, int expected) {
+        if (value == null || value.n() == null) return false;
+        try { return Integer.parseInt(value.n()) == expected; }
+        catch (NumberFormatException malformed) { return false; }
+    }
+
+    private void requireCurrentBindingFormat(Map<String, AttributeValue> item) {
+        AttributeValue keyHash = item.get("keyHash");
+        if (item.get("requestSchemaVersion") == null || item.get("digestVersion") == null
+                || item.get("secretVersion") == null || keyHash == null || keyHash.b() == null) {
+            throw new LegacyBindingConflictException();
+        }
+    }
+
+    private Map<String, AttributeValue> bindingItem(Operation operation, String hash, String digest,
+                                                    BindingMetadata metadata, boolean cleanupComplete) {
         Map<String, AttributeValue> item = new HashMap<>(bindingKey(operation.userId(), hash));
         item.put("itemType", s("OPERATION_IDEMPOTENCY_BINDING"));
         item.put("schemaVersion", n(1));
-        item.put("keyHash", s(hash));
+        if (metadata == null) item.put("keyHash", s(hash));
+        else {
+            item.put("keyHash", AttributeValue.builder().b(SdkBytes.fromByteArray(HexFormat.of().parseHex(hash))).build());
+            item.put("requestSchemaVersion", n(metadata.requestSchemaVersion()));
+            item.put("digestVersion", n(metadata.digestVersion()));
+            item.put("secretVersion", s(metadata.secretVersion()));
+            item.put("expiresAt", s(operation.createdAt().plus(90, ChronoUnit.DAYS).toString()));
+        }
         item.put("operationId", s(operation.operationId().value()));
         item.put("operationType", s(operation.operationType()));
         item.put("requestDigest", s(digest));
@@ -322,6 +423,12 @@ public final class DynamoDbOperationRepository implements OperationRepository {
             throw new IllegalStateException("Malformed operation persistence attribute: " + name);
         }
         return value.s();
+    }
+
+    private static String requiredNumber(Map<String, AttributeValue> item, String name) {
+        AttributeValue value = item.get(name);
+        if (value == null || value.n() == null) throw new LegacyBindingConflictException();
+        return value.n();
     }
 
     private static String nullableString(Map<String, AttributeValue> item, String name) {

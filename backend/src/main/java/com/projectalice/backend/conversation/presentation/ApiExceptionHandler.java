@@ -6,6 +6,10 @@ import com.projectalice.backend.memory.application.InvalidRegisterIdempotencyKey
 import com.projectalice.backend.memory.application.RegisterMemoryIdempotencyKeyRequiredException;
 import com.projectalice.backend.memory.application.InvalidRegisterMemoryRequestException;
 import com.projectalice.backend.memory.application.RegisterIdempotencyUnavailableException;
+import com.projectalice.backend.security.application.HumanSessionService;
+import com.projectalice.backend.security.application.SecurityAuthorityException;
+import com.projectalice.backend.security.presentation.HumanSessionController;
+import com.projectalice.backend.security.infrastructure.DynamoDbSecurityIdentityRepository;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -22,6 +26,43 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 
 @RestControllerAdvice
 public final class ApiExceptionHandler extends ResponseEntityExceptionHandler {
+    @ExceptionHandler({HumanSessionController.DeviceAuthenticationRequiredException.class,
+            HumanSessionService.SessionAuthenticationException.class})
+    ResponseEntity<Map<String,Object>> authenticationRequired(RuntimeException exception, HttpServletRequest request) {
+        boolean device = exception instanceof HumanSessionController.DeviceAuthenticationRequiredException;
+        int status = 401;
+        String code = device ? "DEVICE_AUTHENTICATION_REQUIRED" : "SECURITY_AUTHENTICATION_4010";
+        String detail = device ? "登録済み端末のCredentialが必要です。" : "有効なSessionが必要です。";
+        var response = securityProblem(status, code, detail, request, false,
+                device ? "REAUTHENTICATE_DEVICE" : "REAUTHENTICATE");
+        if (device) response.getHeaders().set(HttpHeaders.WWW_AUTHENTICATE, "Bearer realm=\"alice-local\"");
+        return response;
+    }
+
+    @ExceptionHandler(SecurityAuthorityException.class)
+    ResponseEntity<Map<String,Object>> securityAuthorityUnavailable(SecurityAuthorityException exception,
+            HttpServletRequest request) {
+        return securityProblem(503, "SECURITY_AUTHORITY_5030", "認証情報を確認できません。時間をおいて再試行してください。",
+                request, true, "RETRY_LATER");
+    }
+
+    @ExceptionHandler(DynamoDbSecurityIdentityRepository.SessionLimitReachedException.class)
+    ResponseEntity<Map<String,Object>> sessionLimitReached(
+            DynamoDbSecurityIdentityRepository.SessionLimitReachedException exception, HttpServletRequest request) {
+        return securityProblem(409, "SESSION_LIMIT_REACHED", "有効なSession数が上限に達しています。",
+                request, false, "REVOKE_SESSION");
+    }
+
+    private static ResponseEntity<Map<String,Object>> securityProblem(int status, String code, String detail,
+            HttpServletRequest request, boolean retryable, String recoveryAction) {
+        String id = requestId(request);
+        Map<String,Object> body = problem(status, code, detail, id);
+        body.put("retryable", retryable); body.put("recoveryAction", recoveryAction);
+        HttpHeaders headers = new HttpHeaders(); headers.setContentType(MediaType.parseMediaType("application/problem+json"));
+        headers.setCacheControl("no-store"); headers.set("X-Request-Id", id);
+        return new ResponseEntity<>(body, headers, HttpStatusCode.valueOf(status));
+    }
+
     @ExceptionHandler(ConversationSendException.class)
     ResponseEntity<Map<String,Object>> sendProblem(ConversationSendException exception, HttpServletRequest request) {
         String id = requestId(request);
@@ -56,6 +97,60 @@ public final class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         headers.set("X-Request-Id", id);
         return new ResponseEntity<>(problem(status, code, "登録Requestを確認してください。", id), headers,
                 HttpStatusCode.valueOf(status));
+    }
+
+    @ExceptionHandler(com.projectalice.backend.operation.application.idempotency.IdempotencyKeyV4.InvalidKeyException.class)
+    ResponseEntity<Map<String,Object>> invalidGenericIdempotencyKey(RuntimeException exception, HttpServletRequest request) {
+        return operationProblem(400, "INVALID_IDEMPOTENCY_KEY", request);
+    }
+
+    @ExceptionHandler(com.projectalice.backend.operation.application.idempotency.MemoryExportRequestDigest.InvalidExportRequestException.class)
+    ResponseEntity<Map<String,Object>> invalidExportRequest(RuntimeException exception, HttpServletRequest request) {
+        return operationProblem(400, "VALIDATION_ERROR", request);
+    }
+
+    @ExceptionHandler(com.projectalice.backend.operation.application.idempotency.MemoryExportRequestDigest.RequestTooLargeException.class)
+    ResponseEntity<Map<String,Object>> exportRequestTooLarge(RuntimeException exception, HttpServletRequest request) {
+        return operationProblem(413, "PAYLOAD_TOO_LARGE", request);
+    }
+
+    @ExceptionHandler(com.projectalice.backend.operation.application.idempotency.MemoryExportRequestDigest.DigestUnavailableException.class)
+    ResponseEntity<Map<String,Object>> operationDigestUnavailable(RuntimeException exception, HttpServletRequest request) {
+        return operationProblem(503, "IDEMPOTENCY_SERVICE_UNAVAILABLE", request);
+    }
+
+    @ExceptionHandler(com.projectalice.backend.operation.application.port.OperationRepository.LegacyBindingConflictException.class)
+    ResponseEntity<Map<String,Object>> legacyBindingConflict(RuntimeException exception, HttpServletRequest request) {
+        return operationProblem(409, "IDEMPOTENCY_BINDING_LEGACY_CONFLICT", request);
+    }
+
+    @ExceptionHandler(com.projectalice.backend.operation.application.port.OperationRepository.IdempotencyConflictException.class)
+    ResponseEntity<Map<String,Object>> idempotencyConflict(RuntimeException exception, HttpServletRequest request) {
+        return operationProblem(409, "IDEMPOTENCY_KEY_CONFLICT", request);
+    }
+
+    @ExceptionHandler(com.projectalice.backend.operation.application.OperationIntakeService.UnsupportedIdempotencyVersionException.class)
+    ResponseEntity<Map<String,Object>> unsupportedIdempotencyVersion(RuntimeException exception, HttpServletRequest request) {
+        return operationProblem(422, "UNSUPPORTED_VERSION_COMBINATION", request);
+    }
+
+    @ExceptionHandler({com.projectalice.backend.operation.application.OperationIntakeService.OperationLockUnavailableException.class,
+            com.projectalice.backend.operation.application.OperationIntakeService.OperationPersistenceUnavailableException.class})
+    ResponseEntity<Map<String,Object>> operationUnavailable(RuntimeException exception, HttpServletRequest request) {
+        return operationProblem(503, "OPERATION_SERVICE_UNAVAILABLE", request);
+    }
+
+    @ExceptionHandler(com.projectalice.backend.operation.application.OperationIntakeService.OperationNotFoundException.class)
+    ResponseEntity<Map<String,Object>> operationNotFound(RuntimeException exception, HttpServletRequest request) {
+        return operationProblem(404, "OPERATION_NOT_FOUND", request);
+    }
+
+    private static ResponseEntity<Map<String,Object>> operationProblem(int status, String code, HttpServletRequest request) {
+        String id = requestId(request);
+        Map<String,Object> body = problem(status, code, "Operation Requestを処理できませんでした。", id);
+        HttpHeaders headers = new HttpHeaders(); headers.setContentType(MediaType.parseMediaType("application/problem+json"));
+        headers.setCacheControl("no-store"); headers.set("X-Request-Id", id);
+        return new ResponseEntity<>(body, headers, HttpStatusCode.valueOf(status));
     }
 
     @ExceptionHandler(RegisterIdempotencyUnavailableException.class)
@@ -104,6 +199,10 @@ public final class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         body.put("title", title(code)); body.put("status",status); body.put("detail",detail); body.put("code",code); body.put("requestId",id); return body;
     }
     private static String title(String code) { return switch(code) {
+        case "SECURITY_AUTHENTICATION_4010" -> "Authentication required";
+        case "SECURITY_AUTHORITY_5030" -> "Security authority unavailable";
+        case "DEVICE_AUTHENTICATION_REQUIRED" -> "Device authentication required";
+        case "SESSION_LIMIT_REACHED" -> "Session limit reached";
         case "VALIDATION_ERROR", "MALFORMED_REQUEST", "INVALID_IDEMPOTENCY_KEY", "IDEMPOTENCY_KEY_REQUIRED" -> "Validation failed";
         case "CONVERSATION_NOT_FOUND" -> "Conversation not found";
         case "NOT_ACCEPTABLE" -> "Not acceptable"; case "UNSUPPORTED_MEDIA_TYPE" -> "Unsupported media type";
