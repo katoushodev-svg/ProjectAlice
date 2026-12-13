@@ -9,7 +9,7 @@ import '../controller/conversation_controller.dart';
 final conversationHttpGatewayProvider = Provider<ConversationGateway>((ref) {
   return ConversationHttpGateway(
     configuration: ref.watch(appConfigurationProvider),
-    client: ref.watch(httpClientProvider),
+    client: ref.watch(authenticatedHttpClientProvider),
   );
 });
 

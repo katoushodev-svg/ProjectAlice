@@ -11,3 +11,4 @@
 
 # Local secrets
 .env
+scripts/start-backend-macos.sh

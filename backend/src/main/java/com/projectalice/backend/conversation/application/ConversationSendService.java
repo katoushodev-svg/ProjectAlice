@@ -28,9 +28,13 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Consumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 
 /** Coordinates durable start, AI generation, and terminal persistence for one logical send. */
 public final class ConversationSendService {
+    private static final Logger LOGGER = LoggerFactory.getLogger(ConversationSendService.class);
     private static final ZoneOffset JST = ZoneOffset.ofHours(9);
     private static final int MAX_DELTA_CODE_POINTS = 8_000;
     private final Duration streamTimeout;
@@ -127,15 +131,18 @@ public final class ConversationSendService {
         StringBuilder pendingDelta = new StringBuilder();
         try {
             Instant deadline = clock.instant().plus(useCaseTimeout);
-            TextGenerationResult result = sendMessage.execute(prompt.compose(), user,
-                    new AiExecutionContext(deadline, cancellation), delta -> {
-                        if (delta == null || delta.isEmpty()) return;
-                        if (response.codePointCount(0, response.length()) +
-                                delta.codePointCount(0, delta.length()) > 50_000) throw new IllegalStateException("response length exceeded");
-                        response.append(delta);
-                        pendingDelta.append(delta);
-                        flushDeltas(prepared.requestId(), pendingDelta, output, false);
-                    });
+            TextGenerationResult result;
+            try (MDC.MDCCloseable ignored = MDC.putCloseable("requestId", prepared.requestId())) {
+                result = sendMessage.execute(prompt.compose(), user,
+                        new AiExecutionContext(deadline, cancellation), delta -> {
+                            if (delta == null || delta.isEmpty()) return;
+                            if (response.codePointCount(0, response.length()) +
+                                    delta.codePointCount(0, delta.length()) > 50_000) throw new IllegalStateException("response length exceeded");
+                            response.append(delta);
+                            pendingDelta.append(delta);
+                            flushDeltas(prepared.requestId(), pendingDelta, output, false);
+                        });
+            }
             if (result.finishReason() != TextGenerationFinishReason.COMPLETED || response.isEmpty()
                     || !result.content().equals(response.toString()))
                 throw new IllegalStateException("generation did not complete");
@@ -163,10 +170,20 @@ public final class ConversationSendService {
         } catch (RuntimeException failure) {
             synchronized (cancellation) {
                 if (cancellation.terminal()) return;
-            String code = failure instanceof AiGenerationException aiFailure
-                    && aiFailure.failure().category() == AiFailureCategory.TIMEOUT || cancellation.isCancellationRequested()
-                    ? "RESPONSE_TIMEOUT" : "RESPONSE_GENERATION_FAILED";
-            terminalFailure(prepared, output, code);
+                AiGenerationException aiFailure = failure instanceof AiGenerationException ai
+                        ? ai : null;
+                boolean timedOut = aiFailure != null
+                        && aiFailure.failure().category() == AiFailureCategory.TIMEOUT
+                        || cancellation.isCancellationRequested();
+                AiFailureCategory failureCategory = aiFailure != null
+                        ? aiFailure.failure().category()
+                        : cancellation.isCancellationRequested()
+                                ? AiFailureCategory.CANCELLED
+                                : AiFailureCategory.UNEXPECTED;
+                String code = timedOut ? "RESPONSE_TIMEOUT" : "RESPONSE_GENERATION_FAILED";
+                LOGGER.warn("AI response generation failed requestId={} failureCategory={} exceptionClass={} timeout={} errorCode={}",
+                        prepared.requestId(), failureCategory, failure.getClass().getSimpleName(), timedOut, code);
+                terminalFailure(prepared, output, code);
                 cancellation.markTerminal();
             }
         }

@@ -3435,6 +3435,7 @@ DB2-091〜DB2-120はAcceptedである。次の承認単位はSection 39のRestor
 | Backup Crypto Control | `MEMORY_OPERATION#BACKUP_CRYPTO#CONTROL` | `STATE` | Content-free Lease |
 | Export Snapshot | `MEMORY_OPERATION#BACKUP_EXPORT#<exportOperationId>` | `META` | Content-free Metadata |
 | Export Snapshot Page | same Export PK | `SOURCE#<4-digit page>` | Memory ID / Version only |
+| Export Download Session | same Export PK | `DOWNLOAD#<downloadSessionId>` | Content-free transfer / client completion state |
 
 UUID、OrdinalおよびPage番号はAdapterでCanonical ValidationしてからKeyへ使用する。APIはPK / SK、Lease Owner、Artifact Handle、Ciphertext、DigestまたはInternal Operation IDを返さない。
 
@@ -3586,13 +3587,13 @@ Terminal Resultは`CREATED`、`UPDATED`、`SKIPPED`、`FAILED`または`UNKNOWN`
 
 ### 39.10 Stable Backup Export Snapshot
 
-ExportはIdempotency-Keyを要求せず、Requestごとに新しいExport Operation IDとSnapshotを作る。`MEMORY_OPERATION#BACKUP_CRYPTO#CONTROL`は`FREE / ACTIVE / CLEANUP_PENDING`を持ち、Export / InspectのKDF同時実行をSingle User全体で1件に制限する。Owner、Operation Type、Lease Epoch、固定期限および開始時刻だけを保持し、Passphrase、Derived Key、Archive DigestまたはPayloadを保持しない。
+Generic Operation Bindingを冪等性の正本とする。Bindingは同一Key / 同一Requestを既存Operation IDへ収束させ、異なるRequestをConflictにする。Export ReservationはそのOperation IDを参照し、別Operationを作らない。`MEMORY_OPERATION#BACKUP_CRYPTO#CONTROL`は`FREE / ACTIVE / CLEANUP_PENDING`を持ち、Export / InspectのKDF同時実行をSingle User全体で1件に制限する。Owner、Operation Type、Lease Epoch、固定期限および開始時刻だけを保持し、Passphrase、Derived Key、Archive DigestまたはPayloadを保持しない。
 
-Export開始はMutation Fence不存在、Crypto Control `FREE`、未使用Export OperationおよびSnapshot Metadata `BUILDING`を最大4 Actionの一TransactionでBindingする。Restore InspectionとのCrypto競合ではSnapshot PageやTemporary Archiveを作成しない。Cleanup完了後だけOperation Terminal、Snapshot Cleanup ResultおよびCrypto Control解放を一Transactionで確定する。
+新規Export受付ではGeneric Operation Binding、Operation、Mutation Fence不存在、Crypto ControlおよびSnapshot / Export Reservationを一Transactionで原子的に作成する。既存BindingはこのTransactionより先にStrong Readし、同一RequestならReplay、異なるRequestなら409とする。Crypto Controlが競合した場合は受付Transaction全体を取り消し、Operation、Binding、Snapshot Reservationを残さず409を返す。Export Reservationは同じOperation IDを参照し、別Operationを作らない。Operationは通常の`PENDING`から既存Worker経路で`PROCESSING`へ遷移し、Archive Seal後・Download Session処理中も`PROCESSING`を維持する（API表示は`RUNNING`）。Restore InspectionとのCrypto競合ではSnapshot PageやTemporary Archiveを作成しない。Operation終端化はDownload結果で確定し、Cleanup完了に依存させない。Cleanup完了までCrypto Controlは`CLEANUP_PENDING`に保持する。
 
 安定SnapshotのSource Boundaryは、Memory Reset Pointの`deletionBoundaryVersion`と`currentMemoryCount`、Memory Preferences Versionおよび管理`ALL` Indexから構築する。`currentMemoryCount`はCreate / Delete / Reintroduction / Restore時に既存Boundary Updateと同じActionで増減し、Updateでは値を維持する。負数、10,000超過、Reset Point欠落またはIndex件数不一致はExportをFail Closedにする。
 
-Backup ExportはSnapshot `BUILDING`開始前、`SEALED`公開直前およびHTTP Response Commit直前の三時点でMutation / Recovery Fence不存在をStrong確認する。Fenceを検出した場合はTemporary Snapshot / ArchiveをCleanupし、Partial Archiveを返さずRetry可能な安全な結果へ収束する。
+Backup ExportはSnapshot `BUILDING`開始前、`SEALED`公開直前および一時ArchiveをDownload可能にする直前の三時点でMutation / Recovery Fence不存在をStrong確認する。Fenceを検出した場合はTemporary Snapshot / ArchiveをCleanupし、Partial Archiveを返さずRetry可能な安全な結果へ収束する。
 
 Snapshot作成順序:
 
@@ -3602,9 +3603,11 @@ Snapshot作成順序:
 4. Reset Point / Boundary、Preferences Versionおよび全Source Versionを再確認する。
 5. Snapshot Metadataを`BUILDING`から`SEALED`へ条件付き遷移する。
 6. SEALED Page順にRootを再Hydrateし、Expected Version一致を確認しながらBounded MemoryでPayloadを生成する。
-7. 暗号化完了後、最終Boundary / Preferences / Countを再確認してから完成ArchiveをResponseへCommitする。
+7. 暗号化完了後、最終Boundary / Preferences / Countを再確認してから暗号化Temporary Artifactを封印し、Operationは`PROCESSING`のままDownload可能にする。HTTP転送はDownload Sessionによる別要求とする。
 
-Snapshot PageはOrdinal、Memory IDおよびExpected Versionだけを最大100件、64 KiB以下で保持する。本文、Category、Capture Type、Sensitivity、日時、Preferences値、Archive IDまたはPassphraseを保存しない。Snapshot MetadataはSource Boundary、Preferences Expected Version、Count、Page Count、Snapshot Digest、Status、作成時刻および固定15分期限だけを保持する。
+Snapshot PageはOrdinal、Memory IDおよびExpected Versionだけを最大100件、64 KiB以下で保持する。本文、Category、Capture Type、Sensitivity、日時、Preferences値、Archive IDまたはPassphraseを保存しない。Snapshot MetadataはSource Boundary、Preferences Expected Version、Count、Page Count、Snapshot Digest、Status、作成時刻および固定15分期限だけを保持する。この既存期限をExport全体の上限として共用する。15分が実際のダウンロード時間に十分かは未検証である。
+
+暗号化Temporary Artifactは既存のTemp File／Size・Checksum検証／Atomic Rename境界とBackup KEK / DEKを再利用する。Artifact LocatorはBackend内部のSnapshot / Export Metadataまたは既存Manifest境界にのみ保持し、APIへ返さない。Artifactは設定済みのBackend専用一時領域の内側に限定し、プロセス権限外からのアクセス、Directory外Path、Path TraversalおよびSymlink経由の逸脱を拒否する。物理Storeの具体的な場所、Locator形式、OS権限設定値は未確定である。Restore専用Directory・QuotaをExportへ流用しない。
 
 DB2-202〜DB2-211統合後は、`ALL` IndexからOrdinal連続・Memory ID一意・一ID一VersionのCanonical `(memoryId, version)`集合を作り、Domain-separated `sourceSetDigest`をSnapshot Metadataへ固定する。`currentMemoryCount`、Raw Entry、Unique ID、Snapshot EntryおよびStrong Hydrated Root Countをすべて一致させ、Seal前とResponse Commit直前に集合Digest、Boundary、Preferences VersionおよびFence不存在を再検証する。Index Repair / Promotion中またはMissing + Duplicate等の相殺不整合ではExportをFail Closedにする。
 
@@ -3839,7 +3842,7 @@ Backup Exportは次の三時点でMutation Fence不存在をStrong確認する�
 
 1. Snapshot `BUILDING`開始前
 2. Snapshot `SEALED`公開直前
-3. 完成ArchiveのHTTP Response Commit直前
+3. 完成ArchiveをDownload Availableとして公開する直前
 
 いずれかでFenceを検出した場合、Snapshot PageとTemporary ArchiveをCleanupし、`BACKUP_SOURCE_CHANGED`またはRecovery中を表す安全なRetry結果へ収束する。Restore Execute、Relation Resolve、Explicit Reintroductionおよび通常Memory Mutationは、自身のAuthoritative Transaction内でFence不存在をConditionとして検証する。
 
@@ -3947,11 +3950,19 @@ Multipart Body受理前に次の最大5 Actionを一Transactionで実行する�
 
 各Control Update自身へCondition Expressionを持たせ、同じItemへの別ConditionCheckを重ねない。Crypto競合時にRestore Controlだけを残さず、Restore競合時にCrypto Controlだけを残さない。Transaction応答が不明な場合は同じOperation ID / Idempotency Bindingで両ControlとLeaseをStrong Reconcileし、新Operationを作成しない。
 
-### 41.5 Export Atomic Reservation Transaction
+### 41.5 Export Intake Atomic Transaction
 
-Export開始時はMutation Fence不存在、Crypto Control `FREE`、未使用Export Operation IDおよびSnapshot Metadata `BUILDING`を一TransactionでBindingする。ExportはRequestごとにOperation IDを一つ発行し、Transaction結果不明時に新Operation IDで暗黙再試行しない。
+受付前にUser / Operation Type / Idempotency KeyでGeneric Operation BindingをStrong Readする。同一Requestなら既存OperationをReplayし、異なるRequestまたはOperation Typeなら409とする。Bindingがない新規Requestだけ、次を一Transactionで作成する。
 
-別Restore InspectionがCrypto Slotを持つ場合はSnapshot PageやTemporary Archiveを作成せず`BACKUP_OPERATION_IN_PROGRESS`へ収束する。別Exportが所有する場合も同じである。Restore Global Controlの`PLAN_ACTIVE`だけではExportを禁止しないが、Restore Execute中のMutation FenceまたはCrypto `CLEANUP_PENDING`はFail Closedにする。
+1. 既存R-03のUser Lock Owner / Fence / Lease Condition。
+2. `PENDING` Operation、初期History、Pending Index。
+3. Generic Operation Binding。
+4. Mutation Fence不存在Condition。
+5. Crypto Control `FREE`条件付き取得。
+6. Operation IDを参照するSnapshot Metadata / Export Reservation。
+7. 必要なAudit Sequence / Outbox。
+
+Crypto Control競合、Mutation Fence、または他の条件失敗時はTransaction全体を取り消し、Operation・Binding・Snapshot Reservationを残さない。Crypto競合は`BACKUP_OPERATION_IN_PROGRESS`へMappingする。別Restore InspectionがCrypto Slotを持つ場合もSnapshot PageやTemporary Archiveを作成しない。Restore Global Controlの`PLAN_ACTIVE`だけではExportを禁止しないが、Restore Execute中のMutation FenceまたはCrypto `CLEANUP_PENDING`はFail Closedにする。Transaction結果不明時は同じKey / Operation IDでStrong Reconcileし、新Operation IDを生成しない。
 
 ### 41.6 Inspection Phase Transition and Crypto Release
 
@@ -3991,15 +4002,46 @@ Takeover Workerは同じOperation IDのLease Epochを条件付きで進める。
 - Cleanup未完了状態での新Upload / KDF
 - Result Unknownから新Operation IDへの自動切替
 
+Export RecoveryはDownload Sessionの転送結果とFlutter完了通知を個別にStrong Readする。双方の成功が永続確定していない状態をSUCCESSと推測しない。転送中のProcess停止または転送成功の永続記録前の停止は結果不明として扱い、既存Lock Lease満了後のRecovery照合で失敗側へ確定する。転送を再開しない。転送成功記録後、Flutter通知前のProcess停止ではSnapshot Metadataの既存15分期限まで通知を待つ。期限内に通知がなければOperationをFAILEDにし、Archive / DEK Cleanupを再発見する。新しいRecovery猶予時間は設けない。15分の運用上の妥当性は未検証である。
+
+### 41.8.1 Export Download Session State
+
+Download SessionはExport Snapshotと同じ`pk=MEMORY_OPERATION#BACKUP_EXPORT#<operationId>`に保存し、`sk=DOWNLOAD#<downloadSessionId>`を使用する。Recordは`schemaVersion`, `operationId`, `userId`, issuing `deviceId` / `credentialVersion`, `operationVersion`, `status`, `transferResult`, `clientCompletionResult`, `archiveSizeBytes`, `createdAt`, `expiresAt`および`version`を持つ。`status`は`ISSUED | TRANSFERRING | TERMINAL`、転送結果は`NOT_STARTED | IN_PROGRESS | SUCCEEDED | FAILED`、Client結果は`NOT_RECEIVED | SUCCEEDED | REJECTED`とする。Cleanup状態はSession / Operation状態と独立してSnapshot MetadataおよびCleanup Job側で管理する。Session IDは推測困難な不透明値とし、Memory内容、Passphrase、Token原文、DEK、Archive本文を保存しない。Artifact locatorは既存Temporary Artifact境界に保持し、APIへ公開しない。Snapshot既存期限をSession期限とし、転送開始前かつSnapshot有効中のSession再発行だけを許可する。転送開始後の再発行・再開は禁止する。15分の運用上の妥当性、Artifactの物理Store／Locator形式は未確定である。
+
+Session発行はOperationが`PROCESSING`かつArchiveがSealed / Download Availableであることを条件に許可する。Session期限はSnapshotの固定15分期限とし、転送開始前にSessionが失効してもSnapshotが有効なら再発行できる。Archive GET開始はSession未使用を条件に`transferResult=IN_PROGRESS`へ条件更新し、Range要求を拒否する。HTTP Responseの正常書込み終了後にのみ`SUCCEEDED`を記録し、切断・書込み例外は`FAILED`を記録する。Flutter完了通知は`clientCompletionResult=SUCCEEDED`を別条件更新する。同一成功通知の再送は冪等、相反する通知はConflictとする。Operationは両結果の成功でSUCCESS、転送失敗・中断・期限切れまたは期限内の通知未着でFAILEDとし、Cleanup完了は待たない。
+
+Session lifecycleは`ISSUED → TRANSFERRING → TERMINAL`とする。転送失敗・Session期限切れは成功経路へ戻さずOperationをFAILEDにする。転送成功とClient完了の双方が確認された場合はOperationをSUCCESSにする。Archive／DEK Cleanupは独立状態で進行し、Cleanup失敗でOperation結果を変更しない。
+
+### 41.8.2 Export Download Transactions
+
+HTTP転送、FlutterのローカルFile保存およびArtifact / DEKの物理削除はDynamoDB Transaction外である。各外部処理の前後で永続状態を条件更新し、結果不明時は成功を仮定しない。
+
+| Ledger | Transaction participants and conditions |
+|---|---|
+| TXL-024 Download Session Issue | User Lock Owner / Fence / Lease Condition、Operation `PROCESSING` / sealed Archive / expected Version Condition、未使用Session条件付きPut、必要なAudit Sequence / Outbox。全Actionを一Transactionにする。 |
+| TXL-025 Transfer Result | Lock Owner / Fence / Lease Condition、Operation ID / Version Condition、Session `IN_PROGRESS` Condition、Session transfer result Update、必要なAudit Outbox。HTTP書込み完了後または失敗検知後に結果を一度だけ確定する。 |
+| TXL-026 Client Completion | 認証済みUser / Device / Credential VersionとOperationへのSession束縛、Session未失効 / expected Version Condition、通知結果の条件付きUpdate、必要なAudit Outbox。同一内容の重複通知のみ冪等にする。 |
+| TXL-027 Operation Outcome + Cleanup Enqueue | Lock Owner / Fence / Lease Condition、Operation `PROCESSING` / Version Condition、Session転送・Client結果Condition、Operation Update、History Put、Session Terminal Update、SnapshotのCleanup State Update、Crypto Controlを`CLEANUP_PENDING`にするUpdate、独立したExport Cleanup Job／Export専用Due管理への要求、必要なAudit Sequence / Outbox。双方成功ならSUCCESS、転送失敗・中断・期限切れ・通知期限切れならFAILEDとする。Operation終端化は外部Cleanup結果に依存しない。 |
+| TXL-028 Export Cleanup Step Result | Export Cleanup Job Owner / Epoch / Cursor Conditionを伴うJob Itemの条件付きUpdate。Archive削除またはDEK破棄の各外部処理後に個別に結果を永続化する。外部処理自体はTransaction外であり、同じ処理を安全に再試行できるようにする。 |
+| TXL-029 Export Cleanup Finalize | Export Cleanup Job Owner / Epoch Condition、Archive削除・DEK破棄の双方完了Condition、Snapshot Cleanup State Update、Crypto Control所有者／Epoch条件付き解放、Export Cleanup Job Done／Export専用Due管理更新、必要なAudit Sequence / Outbox。両方の確認後にのみCleanup完了・Crypto Slot解放を確定する。 |
+
+Session期限切れ・転送失敗ではTXL-027でOperationをFAILEDにし、独立Cleanup要求を記録する。物理Archive削除とExport専用DEK破棄の完了はOperationの終端条件ではない。Cleanup失敗時もOperation結果を変更せず、Crypto Controlを`CLEANUP_PENDING`に保持して再発見可能にする。Retry間隔・上限・最終運用状態は未決であり、削除失敗をCleanup完了扱いにしない。
+
 ### 41.9 Final Cleanup Transactions
 
 Restore Inspection Cleanup完了時は、Inspection Lease Terminal化、Idempotency Binding Result、Restore Control解放および、まだ同Operationが所有している場合のCrypto Control解放を一Transactionで行う。Cryptoが既に`ANALYZING`遷移時に解放済みなら、Owner / Epochを照合してRestore側だけを解放する。
 
-Export Cleanup完了時はExport Operation Terminal化、Snapshot Metadata / Cleanup ResultおよびCrypto Control解放を一Transactionへまとめる。Snapshot PageやFile Artifactの物理CleanupはTransaction前に完了確認し、失敗時はControlを`CLEANUP_PENDING`のまま維持する。
+Exportのダウンロード結果確定Transaction（TXL-027）はOperationをSUCCESSまたはFAILEDへ終端化し、Historyと独立したExport Artifact Cleanup要求を記録する。Cleanup JobにはOperation ID、Artifact Locator、Export専用DEKの非秘密参照、Archive削除結果、DEK破棄結果およびExport専用Due管理情報を保持し、Snapshot Metadataの期限後もCleanup完了まで必要な参照を失わない。Export Artifact CleanupはOperationの90日Retentionと独立したJob保持期間を持ち、R-12 Operation Retention Cleanupとは別の処理とする。R-12からJob／Checkpoint、Owner／Epoch／Lease／FencingおよびRecoveryの基本構造を再利用する方針だが、既存Job構造をそのまま適用できるかは未確定である。Export専用Due管理の具体的なキー構造も未確定とする。
+
+Cleanup Workerは暗号化Archiveの削除とExport専用DEKの破棄をTransaction外で別々に実行し、それぞれの結果をTXL-028で耐久記録する。片方だけ成功した場合は残る処理を再試行する。両方の完了をStrongに確認できるまでCrypto Controlは`CLEANUP_PENDING`のままとし、新Export / Inspectへ割り当てない。TXL-029でSnapshot Cleanupを完了化し、Crypto Controlを所有者／Epoch条件付きで解放する。OperationがSUCCESSまたはFAILEDでCleanupが失敗しても、その終端結果を維持する。削除確認方法、CleanupのRetry間隔・上限・最終運用状態は未確定であり、物理Storeや鍵管理方式を推測して補わない。
+
+Export Artifact CleanupはR-12 Operation／History／Binding Retention Cleanupとは独立する。R-12の90日Operation RetentionやDue IndexをExport Artifact Cleanupの実行期限として流用しない。R-12のJob／Checkpoint、Owner／Epoch／Lease／FencingおよびRecoveryの基本パターンは再利用候補とするが、Export専用Due管理とOperation Retention終了後も存続するJob保持を必要とする。既存R-12 Job構造の直接適用可否、Due管理のキー構造、Retry間隔・上限は未確定である。
+
+Artifact LocatorはBackend内部に限定し、公開API、Audit、Logへ出さない。保存領域はBackend専用一時領域内に制限し、プロセス権限、正規化Path、Directory境界、Symlink拒否、削除の完了確認を実装契約とする。物理保存先、Locator形式、OS権限値は未確定である。Restore専用DirectoryおよびQuotaはExportへ適用しない。
 
 ### 41.10 Limits, Observability and Required Tests
 
-Restore Atomic Reservationは最大5 Action、Export Reservationは最大4 Action、Cleanup Finalizationは最大5 Actionとし、Alice上限25 Action / 512 KiB以内に固定する。
+Restore Atomic Reservationは最大5 Action、Export受付TXL-015およびExport Download / CleanupのTXL-024〜029は各Ledger上限内とし、Alice上限25 Action / 512 KiB以内に固定する。
 
 必須Test:
 
@@ -4337,7 +4379,7 @@ Snapshot MetadataはDomain-separated Canonical Binary Encodingから計算した
 
 `currentMemoryCount = ALL raw entry count = unique memoryId count = snapshot entry count = hydrated root count`
 
-Seal直前にSnapshot PageからOrdinal連続性とSource Set Digestを再計算し、Strong HydrationしたRoot集合のDigestと一致させる。HTTP Response Commit直前には、Fence不存在を確認して`ALL` IndexとBoundaryを再読込し、Count、Canonical Set Digest、Preferences VersionおよびDeletion BoundaryがSEALED Metadataと一致する場合だけ完成Archiveを返す。
+Seal直前にSnapshot PageからOrdinal連続性とSource Set Digestを再計算し、Strong HydrationしたRoot集合のDigestと一致させる。Download Available公開直前には、Fence不存在を確認して`ALL` IndexとBoundaryを再読込し、Count、Canonical Set Digest、Preferences VersionおよびDeletion BoundaryがSEALED Metadataと一致する場合だけ完成Archiveを公開する。Archive取得は後続のDownload Sessionで行う。
 
 Index Repair / Promotion中はExportをFail Closedにする。変化時はPartial Archiveを返さず最大1回だけ全工程を再開し、再変化時は`BACKUP_SOURCE_CHANGED`へ収束させる。
 
@@ -4388,7 +4430,7 @@ Index Repair / Promotion中はExportをFail Closedにする。変化時はPartia
 | TXL-012 | Device Rotate | 4 | 32 KiB |
 | TXL-013 | Device Revoke | 4 | 32 KiB |
 | TXL-014 | Restore Plan Start | 5 | 32 KiB |
-| TXL-015 | Export Plan Start | 4 | 32 KiB |
+| TXL-015 | Export Intake + Operation / Binding / Crypto / Snapshot Reservation | 10 | 512 KiB |
 | TXL-016 | Plan / Cleanup Finalize | 5 | 64 KiB |
 | TXL-017 | R-01 Operation Create (including optional Created Audit) | 7 | 128 KiB |
 | TXL-018 | R-01 PENDING → PROCESSING (including optional Audit) | 9 | 192 KiB |
@@ -4397,6 +4439,12 @@ Index Repair / Promotion中はExportをFail Closedにする。変化時はPartia
 | TXL-021 | R-01 Cleanup History / related-item chunk | 25 | 512 KiB |
 | TXL-022 | R-01 Cleanup final Operation / Binding commit (including optional Audit) | 7 | 128 KiB |
 | TXL-023 | Audit Event delivery + Cursor advance | 3 | 128 KiB |
+| TXL-024 | Export Download Session Issue | 6 | 128 KiB |
+| TXL-025 | Export Backend Transfer Result | 6 | 128 KiB |
+| TXL-026 | Export Flutter Completion Notice | 6 | 128 KiB |
+| TXL-027 | Export Operation Outcome + Cleanup Enqueue | 10 | 512 KiB |
+| TXL-028 | Export Cleanup Step Result | 2 | 32 KiB |
+| TXL-029 | Export Cleanup Finalize + Crypto Slot Release | 8 | 128 KiB |
 
 各LedgerはAction Rowとして`logicalKey`、完全なPK / SK Template、`PUT | UPDATE | DELETE`、最大Encoded Item / Expression Size、Condition、必須 / 分岐、同一Item Key Groupを持つ。DynamoDBが同一Itemへの複数Actionを許さないため、同じPK / SKへのConditionは独立`ConditionCheck`にせず、そのItemのPut / Update / Deleteへ統合する。
 
@@ -4429,6 +4477,8 @@ Ledger Fixtureは次のLogical Actionを完全なPK / SKへ展開する。`IDX[6
 | `EXECUTION_REQUEST` | Operation PK / `EXECUTION#<sourceVersion>#<eventId>` | Put / Delete | 8 KiB |
 | `EXECUTION_QUEUE` | `MEMORY_OPERATION#EXECUTION#SHARD#<00..07>` / `READY#<dueTime>#<eventId>` | Put / Update / Delete | 4 KiB |
 | `WORKER_STATE` | Operation PK / `WORKER#<eventId>` | Put / Update / Delete | 4 KiB |
+| `DOWNLOAD_SESSION` | `MEMORY_OPERATION#BACKUP_EXPORT#<operationId>` / `DOWNLOAD#<downloadSessionId>` | Put / Update | 8 KiB |
+| `DOWNLOAD_SESSION` | Export PK / `DOWNLOAD#<downloadSessionId>` | Put / Update | 8 KiB |
 | `OPERATION_BINDING` | `MEMORY_OPERATION#IDEMPOTENCY#USER#<encodedUserId>#<keyHash>` / `KEY` | Put / Update | 8 KiB |
 | `AUDIT_SEQUENCE` | Audit Coordination: `USER#<encodedUserId>#AUDIT#SEQUENCE` / `COUNTER` | Update | 2 KiB |
 | `AUDIT_OUTBOX` | Audit Coordination: `OUTBOX#AUDIT#SHARD#<00..07>` / `USER#<encodedUserId>#SEQ#<20-digit>#<eventId>` | Put / Update / Delete | 64 KiB |
@@ -4445,7 +4495,7 @@ Operation Fixtureは次の最大分岐を展開し、予約枠も具体的なAct
 | TXL-005〜010 | 対応するCreate / Update CoreへGuard、Restore Action Result / SummaryまたはRelation Review / Result / Bindingを加えた最大14 / 14 / 20 / 16 / 21 / 17 Row |
 | TXL-011〜013 | Section 38.5のDevice Metadata、Locator、Directory、Control。Issue 4、Rotate 4、Revoke 4 Row |
 | TXL-014 | Mutation Fence、Restore Control、Crypto Control、Inspection Lease、Create Bindingの5 Row |
-| TXL-015 | Mutation Fence、Crypto Control、Export Operation、Snapshot Metadataの4 Row |
+| TXL-015 | Lock Owner / Fence / Lease Condition、Operation Put、initial History Put、Generic Operation Binding Put、Pending Index Put、Mutation Fence Condition、Crypto ControlのFREE条件付き予約、Snapshot Metadata / Export Reservation Put、必要なAudit Sequence / Outbox。既存BindingのStrong ReadとReplay / Conflict判定を先行し、新規時は全Actionを一Transactionにする。Crypto競合では全Actionを取り消しOperation / Bindingを残さない。 |
 | TXL-016 | Owner Result、Plan / Operation Terminal、Cleanup Result、Control Release、Binding Terminalの最大5 Row |
 | TXL-017 | Lock ConditionCheck、Operation Put、initial History Put、Idempotency Binding Put、Pending Index Put、必要時のAudit Sequence Update + Audit Outbox Put（最大7 Row） |
 | TXL-018 | Lock ConditionCheck、Operation Update、History Put、Pending Index Delete、Execution Request Put、Queue Index Put、Worker State Put、必要時のAudit Sequence Update + Outbox Put（最大9 Row） |
@@ -4454,6 +4504,12 @@ Operation Fixtureは次の最大分岐を展開し、予約枠も具体的なAct
 | TXL-021 | Lock ConditionCheck、Operation終端 / Version ConditionCheck、Cleanup Job Cursor Update、History / Checkpoint / Execution関連Item Deleteを最大22件。合計25 Action / 512 KiB以内 |
 | TXL-022 | Lock ConditionCheck、Operation Delete、Idempotency Binding Cleanup Update、Cleanup Job Done Update、Due Index Delete、必要時のAudit Sequence / Outbox（最大7 Row） |
 | TXL-023 | Audit Event Put、Audit Outbox Complete Update、User Delivery Cursor Updateの3 Row。Cursorは`lastDeliveredSequence = event.sequence - 1`を条件とする |
+| TXL-024 | Lock Owner / Fence / Lease Condition、Operation `PROCESSING` / Version Condition、Snapshot Sealed Condition、unused Download Session Put、必要なAudit Sequence / Outbox。 |
+| TXL-025 | Lock Owner / Fence / Lease Condition、Operation ID / Version Condition、Session `IN_PROGRESS` Condition / Transfer Result Update、必要なAudit Sequence / Outbox。外部HTTP転送自体はTransaction外。 |
+| TXL-026 | Lock Owner / Fence / Lease Condition、Operation ID / Version Condition、Operation / User / Download Session BindingとSession expected Version Condition / Client Completion Result Update、必要なAudit Sequence / Outbox。Flutter側File保存自体はTransaction外。 |
+| TXL-027 | Lock Owner / Fence / Lease Condition、Operation `PROCESSING` / Version Condition、Session結果Condition、Operation Outcome Update、History Put、Session Terminal Update、Snapshot Cleanup Pending Update、Crypto Control `CLEANUP_PENDING` Update、独立Export Cleanup Job / Export専用Due管理の要求、必要なAudit Sequence / Outbox。双方成功ならSUCCESS、転送失敗・中断・期限切れ・通知期限切れならFAILED。物理Cleanupは含めない。 |
+| TXL-028 | Archive削除またはDEK破棄の各外部処理後、Cleanup Job Owner / Epoch / Cursor Conditionを伴うCleanup Job Itemの結果Update。各外部処理はTransaction外であり、結果を個別に耐久化する。 |
+| TXL-029 | Cleanup Job Owner / Epoch Condition、Archive削除・DEK破棄の双方完了Condition、Snapshot Cleanup Complete、Crypto Control解放、Cleanup Job Done / Due Index Delete、必要なAudit Sequence / Outbox。両方の確認後だけCleanup完了・Crypto Slot解放を確定する。 |
 
 同じCodeが複数回現れる場合も展開後PK / SKは一意でなければならない。最大Compositionより少ない分岐はLedgerでOptionalと宣言されたRowだけを除外でき、Core Atomicityに必要なRowを実装側判断で削除しない。
 
@@ -4461,7 +4517,7 @@ Operation Fixtureは次の最大分岐を展開し、予約枠も具体的なAct
 
 | ID | Decision | Status |
 |---|---|---|
-| DB2-212 | TXL-001〜016をOperation別Transaction LedgerのSource of Truthにする | Accepted |
+| DB2-212 | TXL-001〜023をOperation別Transaction LedgerのSource of Truthにする。DB2-244以降の追加Ledgerを含む | Accepted |
 | DB2-213 | Alice Hard Limitを25 Action / 512 KiBのまま維持する | Accepted |
 | DB2-214 | Ledger Rowへ完全Key、Action種別、最大Size、Conditionおよび分岐を保持する | Accepted |
 | DB2-215 | 同一PK / SKへの複数ActionをPlan構築時に拒否する | Accepted |
@@ -4564,6 +4620,10 @@ Crash / Timeout後は同じCompaction ID / Epochを再開し、部分的な新Ge
 | DB2-241 | GET / Confirm / Executeを228 Items / 8,650,752 Bytes以内に制限する | Accepted |
 | DB2-242 | 不整合時に古いSelectionを黙示利用せずFail Closedにする | Accepted |
 | DB2-243 | Compaction Crash / Retry / Expiry / Limit境界Testを必須化する | Accepted |
+| DB2-244 | Generic Operation BindingをExport冪等性の正本とし、Reservationは既存Operation IDを参照する | Accepted — 2026-12-08 |
+| DB2-245 | Export Download SessionはOperation PK配下で転送結果とFlutter完了結果を別々に永続化する | Accepted — 2026-12-08 |
+| DB2-246 | Transfer成功とClient完了の双方を条件確認した場合のみExport OperationをSUCCESSにする | Accepted — 2026-12-08 |
+| DB2-247 | MEMORY_EXPORTのOperation SUCCESS／FAILEDはダウンロード結果で確定する。SUCCESSにはBackend転送成功とFlutter完了通知の両方を要し、Archive削除／専用DEK破棄の完了をOperation終端化の前提としない。Cleanup完了はCrypto Slot解放条件とし、Cleanup失敗でOperation終端状態を変更しない。他Operationの終端化・Retention Cleanupには適用しない | Accepted — 2026-12-08 |
 
 ### 47.5 Integration and Focused Re-review Boundary
 
@@ -4647,13 +4707,11 @@ SK = COUNTER
 Audit Outbox PK = OUTBOX#AUDIT#SHARD#<00..07>
 SK = USER#<encodedUserId>#SEQ#<20-digit sequence>#<eventId>
 
-Audit Outbox Shard Lock PK = OUTBOX#AUDIT#LOCK#SHARD#<00..07>
-SK = STATE
-Attributes = ownerId, fencingToken, leaseExpiresAtEpochMillis, heartbeatAtEpochMillis
-
 Delivery Cursor PK = USER#<encodedUserId>#AUDIT#DELIVERY
 SK = CURSOR
 ```
+
+Audit OutboxにShard単位のLock Itemは設けない。複数Workerの競合制御は各Outbox Itemの条件付きClaimと`claimEpoch`によるFencingで行う。他用途のLock契約は変更しない。
 
 Audit Eventの保存先Keyは既存契約を維持する。
 
@@ -4776,13 +4834,82 @@ Checkpoint詳細はOperation METAへ埋め込まない。
 
 Audit Coordination Tableは`pk` / `sk`を使う。Sequence Counterは`lastSequence`, `version`、Delivery Cursorは`lastDeliveredSequence`, `version`を保持する。Audit Outboxは`eventId`, `userId`, `sequence`, `eventType`, `timestamp`, `schemaVersion`, Content-free payload, `status`, `attemptCount`, `nextRetryAtEpochMillis`, `claimOwnerId`, `claimEpoch`, `leaseExpiresAtEpochMillis`を持つ。Counter / CursorにTTLは付けない。成功Outboxは7日保持し、未解決FAILEDはTTLなしとする。
 
+Audit OutboxにClaim用途を示す`claimPurpose`と、元Eventの復元用`eventSnapshot`を追加する。`claimPurpose`は`DELIVERY`または`RECONCILIATION`であり、通常Claimは`DELIVERY`、期限切れ後の照合用再Claimは`RECONCILIATION`を条件付き更新で保存する。照合用再Claimがさらに期限切れになっても`RECONCILIATION`を維持する。配送TransactionのOutbox更新は`claimPurpose = DELIVERY`を必須条件とし、Owner / Epoch / Leaseも検証する。Retry回数は照合Claimでは増加しない。用途が欠落した旧Claimを通常配送の権限とみなさない。
+
+`eventSnapshot`はVersion付きMapとし、Eventの全属性を生成元が根拠を持って明示する。Snapshot Version 1は必須属性に加え、意図的に値がない任意属性をDynamoDBの明示的なNULLで保存し、欠落・不明・未対応Versionと区別する。元のEvent属性とOutbox基本属性は矛盾してはならない。旧ItemのSnapshot欠落・不完全・未知Versionは自動配送せず、推測移行しない。新属性は新しいState・GSI・Shard Lockを導入しない。
+
+**Audit Event Hash Version 1仕様候補（未承認）:** 以下は具体化した候補であり、人間の承認前のため確定仕様ではない。
+
+- RFC 8785 (JCS)でCanonical JSONを生成し、SHA-256をUTF-8バイト列へ適用して小文字16進数で保存する。Version識別子候補は`JCS_SHA256_V1`。未知Versionは`UNSUPPORTED_VERSION`とし、過去Versionの検証器は維持する。
+- 固定メンバーは`eventId`, `userId`, `sequence`, `eventType`, `severity`, `actorType`, `actorId`, `targetType`, `targetId`, `operationId`, `recoveryId`, `correlationId`, `timestamp`, `schemaVersion`, `payload`。`eventHash`, `hashVersion`と運用管理属性を除外する。必須は`eventId`, `userId`, `eventType`, `timestamp`, `sequence`, `schemaVersion`。`severity`, Actor / Target, `recoveryId`等は任意であり、欠落・NULLはJSON `null`に統一する。`operationId`と`correlationId`はEvent Type別Payload Schemaに従う。
+- Payload Schema Version 1候補の対象は`OPERATION_CREATED`と`OPERATION_PROCESSING_STARTED`。Payloadは必須文字列`operationId`, `correlationId`を持つJSON Objectとし、Event本体の同名フィールドとの一致を要求する。余分なプロパティ、NULL、重複キー、不正JSONは拒否する。不正JSONは`INVALID_EVENT`。他のEvent Typeや未確認の構造を推測追加しない。JSON生成には実装時にライブラリを使い、Factoryの文字列手組みを用いない。
+- SequenceはCanonical投影上の10進文字列。Domainの`long`およびDynamoDB Number型は変更しない。TimestampはEvent属性の完全値をUTC・ISO 8601・小数秒9桁固定で表す。Instantのナノ秒を保持し、丸め・切り捨てなし、不足桁はゼロ埋め。Event Keyの既存ミリ秒精度形式は維持する。Unicode正規化はしない。
+- EventとSnapshotに同一`eventHash`・`hashVersion`を永続化前に生成・保存する。両属性はペアで管理し、片方のみは不整合。Event / Snapshot不一致は正常配送不可、未知Versionは`UNSUPPORTED_VERSION`。
+- 既存HashをVersion 1準拠とみなさず、一括再計算・書換えをしない。承認後の新規Eventから適用し、Hash未設定Eventは`VALID`としない。既存データの再計算は独立した信頼できる証拠がある場合のみ検討する。
+
+**残る判断事項:** 本候補の人間による承認、実DBの分布・移行対象件数、独立証拠の要件。実DBの調査前に移行対象・件数を確定しない。Hash未検証配送を本番で許可しない。
+
 すべての生成元は同じUser Sequence発行処理を呼ぶ。業務Transactionは、業務Table上の必要ActionにAudit Coordination TableのCounter Conditional UpdateとOutbox Conditional Putを加える。Conversation業務TransactionはConversation Table + Audit Coordination Table、Memory Operation TransactionはMemory Table + Audit Coordination Tableを使い、ConversationとMemoryの業務Itemを同一Transactionへ含めない。Audit EventはAudit Event Tableへ配送するときだけ作成する。
 
-Counter競合ではStrong Readして最新Version / SequenceでTransactionを組み立て直す。同じEvent IDで作成結果が不明な場合はOutboxのSequence KeyをStrong Readして照合する。Delivery Workerは`event.sequence = lastDeliveredSequence + 1`の場合のみAudit Eventを保存し、Event Put、Outbox `COMPLETED`、Cursor更新を一Transactionで確定する。Event Put条件はEvent ID未使用、Cursor条件は直前Sequence一致とする。後続イベントが別ShardにあってもCursorが進むまで配信しない。
+Counter競合ではStrong Readして最新Version / SequenceでTransactionを組み立て直す。同じEvent IDで作成結果が不明な場合はOutboxのSequence KeyをStrong Readして照合する。Delivery Workerは`event.sequence = lastDeliveredSequence + 1`の場合のみAudit Eventを保存し、Event Put、Outbox `COMPLETED`、Cursor更新を一Transactionで確定する。Event Put条件は完全PK/SKが未使用、Cursor条件は直前Sequence一致とする。後続イベントが別ShardにあってもCursorが進むまで配信しない。
 
 FAILED Eventで後続Sequenceを止める。管理者解決は原因を修正して同じEvent ID / Sequence / Payloadを再配信し、Cursorを連続進行させる。Sequenceを飛ばす、推測Eventを作る、FAILEDを削除する操作は禁止する。監査記録訂正は新Sequenceの別Eventで行う。
 
+Audit Delivery Workerは固定8 Shardを使用し、GSI / LSI、Shard Lock、永続Scan Cursorを追加しない。Pollingは5分間隔、Query Page Sizeは100、`LastEvaluatedKey`で継続する。1 Worker・1 Polling・1 Shardの予算は評価したItem最大100件とし、COMPLETED / FAILED / Sequence待ち / 保留も含める。取得・評価・Claim・配送完了の件数は別々に計測する。Shard Cursorはプロセス内で保持し、並列はWorkerインスタンス単位で最大4 Shardとする。複数Worker全体の並列制限、厳密な公平性、再起動をまたぐ公平性、最大待機時間は保証しない。
+
+OutboxのClaim Owner IDはWorker Instance UUID、Leaseは60秒、Heartbeatは20秒。Claim成功ごとに`claimEpoch`を1増加してFencingする。`attemptCount`は初回配送を除くRetry枠の消費回数で、通常の`RETRY_WAIT`からのRetry Claim成功時のみ原子的に増加する。Lease切れ再Claimと結果照合では増加しない。Retryは最大5枠で、5枠消費後も照合目的の再Claimは可能だが新しい配送Retryは行わない。5回目のRetryが確定して失敗した場合はFAILEDとし、結果不明または未配送は保留・照合して管理者対応とする。
+
+分類不明、Transaction結果不明、整合性調査は既存の`RETRY_WAIT`と`lastErrorCode`で区別し、保留コード、コード欠落またはRetry時刻欠落のItemは通常Claimしない。保留対象を通常配送Retryに進ませず、条件付き更新または期限切れ再Claimによる旧WorkerのFenceを確定してから照合する。照合不能の場合は自動配送せず、管理者による解決・再開には認可と操作記録を要する。DB障害で保留更新が不可能な場合、保留の永続化やDB外通知の到達を保証できない。`lastErrorCode`は既存実装が保持する属性であり、未登録の旧Itemや欠落値は安全側に扱う。
+
+Eventは完全PK/SKとEvent ID、User ID、Sequence、Event Type、Severity、Timestamp、Schema Version、Payloadを照合し、Actor、Target、Operation ID、Correlation ID、Hash等も復元可能な範囲で照合する。必要な同一性を確認できない場合や内容不一致は保留する。既存Eventを上書きせず、Event Putを省略した2 Action修復を行わない。完全キーの条件付きPutだけでは、同一Event ID・異なるキーの全体一意性を保証しない。取消理由が不明、空、Action数と不一致または未知の場合はUNKNOWNとして保留する。
+
+Audit専用BackoffのRetry番号`n = 1..5`の指数上限は`min(60秒, 5秒 × 2^(n-1))`とし、Equal Jitterで上限の半分以上・上限未満の待機を選ぶ。`nextRetryAt`は確定した失敗時刻と待機時間から計算し、Clockと乱数源は注入可能とする。Polling経路では次の5分Polling以降が実際のRetry開始契機となる。通常経路のStreamsとの共通Claimは維持する。Recovery固有の15分制限は適用しない。
+
+**確定Worker分類・状態遷移:** 一時的障害は承認済みコード・確定したDynamoDB応答の場合のみ最大5枠Retry、恒久的障害は`FAILED`、Transaction結果不明は保留してFence後Reconciliation、整合性異常・照合不能は保留して管理者調査とする。例外クラスだけで分類しない。`ConditionalCheckFailed`は`NOT_ELIGIBLE`として再読取り・再評価する。`TransactionCanceledException`は3 ActionそれぞれのCancellation Reasonを検査し、理由の欠落、空、未知、Action数不一致、または結果の確実性が不足する場合は保留する。Action理由が不明なまま自動配送・Retry・FAILED確定を行わない。
+
+状態遷移は`PENDING`初回Claim、`PROCESSING`配送中、`RETRY_WAIT`通常Retryまたは保留、`FAILED`管理者解決待ち、`COMPLETED`終端とする。保留は既存`RETRY_WAIT`と属性で表す。通常Retryは承認済み一時障害コードおよび`nextRetryAt`があり、時刻到達かつ`attemptCount < 5`の場合のみ許可する。保留コード、未知/欠落コード、`nextRetryAt`欠落は通常Claimしない。初回配送は回数外、Retry Claim成功だけが回数を増やし、5回目の確定失敗はFAILEDとする。5枠後の未配送・結果不明はFAILEDにせず保留する。
+
+期限切れ`PROCESSING`と保留`RETRY_WAIT`はReconciliation Claimで取得可能とし、先に条件付きEpoch更新で旧WorkerをFenceしてから照合する。照合ClaimはRetry回数を増やさない。Event・Outbox・Cursorを一貫して確認し、結果不明・不一致・照合不能なら自動配送しない。`FAILED`は通常Claim対象外とし、管理者復旧機能がない間は自動再開しない。
+
+配送成功はEvent Put、Outbox `COMPLETED`更新、Delivery Cursor更新の3 Actionを一つのDynamoDB Transactionで行う。Owner、`claimEpoch`、Lease、`claimPurpose=DELIVERY`、SequenceとCursor条件を検証する。Sequence 1のCursor初期化はCursor不在が条件成立した場合のみ第3 Actionで行う。既存Eventに対する2 Action修復は禁止する。Transaction応答不明時は無条件に再配送せず、Fence後Reconciliationへ進める。
+
+Pollingは5分間隔、8 Shard、Query Page Size 100、1 Worker・1 Polling・1 Shardあたり評価上限100、Workerインスタンス単位で最大4 Shard並列とし、Streamsと同じClaim処理を使う。Shard Lock、GSI、永続Scan Cursorは追加しない。コード上は`JCS_SHA256_V1` Hash生成、Hash・Payload Schema・Event Snapshotの検証、およびWorker配送前検証を実装済みである。ただしHash V1の設計は未承認で、AWS実環境での検証も未完了のため、本番配送経路を有効化しない。
+
+#### G-01-B Audit Scope Extension
+
+The full accepted Security Event taxonomy, `SYSTEM_SHA256_V1` canonical contract, Snapshot comparison, legacy compatibility, and test contract are normative in `docs/security-design.md` §31.19. This subsection is authoritative for the physical keys and transaction boundary. Reuse the existing Audit Coordination Table and Delivery Worker; add no Audit Table, Worker, Runtime, GSI, or Shard Lock. User and System Scopes use independent Sequence Counters and Delivery Cursors. A System Event has `scopeType=SYSTEM` and no `userId` attribute; a User Event has `scopeType=USER` and its actual `userId`.
+
+| Item | `pk` | `sk` |
+|---|---|---|
+| System Security Event | `SYSTEM#SECURITY#AUDIT#EVENT#<eventId>` | `EVENT` |
+| Security Event ID reservation (Coordination Table) | `SYSTEM#SECURITY#AUDIT#EVENT_ID#<eventId>` | `RESERVATION` |
+| System Security Sequence | `SYSTEM#SECURITY#AUDIT#SEQUENCE` | `COUNTER` |
+| System Security Delivery Cursor | `SYSTEM#SECURITY#AUDIT#DELIVERY` | `CURSOR` |
+| System Security Outbox | `OUTBOX#AUDIT#SHARD#<00..07>` | `SYSTEM#SECURITY#SEQ#<20-digit>#<eventId>` |
+
+The Event key is conditionally written during delivery. A conditional Event ID reservation in the existing Coordination Table prevents reuse of that ID by another Outbox item before delivery; the reservation is retained with the Audit evidence. Sequence allocation is version/last-sequence conditional; Outbox and Event ID reservation Puts are conditional on key absence. System Event, Outbox, and Snapshot store `scopeType=SYSTEM`, `hashVersion=SYSTEM_SHA256_V1`, `payloadVersion=1`, and matching `eventHash`; System records omit `userId`. Event and Outbox Snapshot must agree on Scope, Event ID, Sequence, Event Type, Schema/Payload Version, timestamp, payload, hash version, and Hash. Security state mutation, Sequence update, Event ID reservation, and Outbox Put are one DynamoDB transaction. Delivery is the existing three-action transaction: Event Put, Outbox `COMPLETED`, and the Scope-specific Cursor update, all with their existing conditions. User Scope keys and the unapproved `JCS_SHA256_V1` candidate are unchanged.
+
+Legacy User records with no `scopeType` remain User Scope only when the existing non-empty `userId`, User-specific keys, and existing schema/integrity checks all agree. They are not rewritten or rehashed. Invalid or inconsistent records are held/quarantined and never inferred to be System Scope. The Security design gate is closed by `security-design.md` §31.19; implementation and environment verification remain separate gates.
+
+#### G-01-B Security / Privacy Table
+
+Use one dedicated Security / Privacy Table. The table name is supplied by Infrastructure configuration. Do not move the existing `DEVICE_CREDENTIAL#...` records from the Memory Table. The new table uses `pk` / `sk`, has no GSI, and stores `itemType`, `schemaVersion`, and applicable timestamps on each item. Project Alice has one configured fixed OWNER; only one User ID is in use.
+
+| Item | `pk` | `sk` | Required data / access rule |
+|---|---|---|---|
+| Human Session | `USER#<userId>` | `SESSION#<sessionId>` | Binary SHA-256 `tokenHash`, issuing Device ID and Credential Version, status, issued/expiry/revocation timestamps. Authentication checks Session status, fixed expiry, and that the referenced Allowed Device Credential remains active at the same version; TTL is cleanup only. A token-hash locator item (`SESSION_TOKEN#<lowercaseHexTokenHash>` / `LOCATOR`) supports direct lookup and is updated atomically with the Session. |
+| Session Slot | `USER#<userId>` | `SESSION_SLOT#00` … `SESSION_SLOT#04` | Session ID and expiry. The application finds an absent/expired slot, then creates/overwrites it with an expiry condition in the same transaction as Session and token-locator creation. Contention retries another available slot; five occupied live slots rejects issuance. Revoke frees only a slot whose Session ID matches. |
+| Permission | `USER#<userId>` | `PERMISSION#<providerId>#<dataCategory>#<purpose>` | Preserve approved key. Store `status`, monotonically increasing `version`, `createdAt`, `updatedAt`, `updatedBy`. Strong Read; no cache; absent means DENIED. |
+| Dispatch | `USER#<userId>` | `DISPATCH#<dispatchId>` | Unique Dispatch ID, Permission tuple/version, state, reservation/expiry and fencing metadata needed by the approved Recovery contract. UNKNOWN is not automatically resent. |
+| Migration Manifest | `MIGRATION#<migrationId>` | `SOURCE#<sourceReferenceDigest>` | Source table/key reference, item type, independently verified owner-evidence reference (or quarantine outcome), content-free checksum, destination key/schema version, outcome and timestamps. Conditional creation/update makes reruns idempotent; never overwrite a destination or delete the preserved source on rollback. |
+
+Session locator key encodings must use opaque identifiers/digests and must not expose credential secrets. Permission writes and Dispatch reservation/revocation use the shared Permission Item as the transaction conflict point. TTL may clean expired Session data only; it never establishes authentication, permission, or Dispatch validity. Keep unresolved Dispatch records until Recovery resolves them; terminal retention follows the applicable accepted retention contract.
+
+Session cap transaction: after a strongly consistent slot read, transact a conditional Slot Put/Update together with Session Put and token-locator Put. A concurrent issuer may win a different free slot, but no more than five distinct slots can be active. Revoke conditionally updates the Session and deletes the matching token locator and matching Slot; Slot deletion accepts an absent item or requires the stored Session ID to match, so a stale revoke cannot remove a reused Slot. TTL deletion does not release authority; an expired slot is reusable only through the conditional issuance transaction. `tokenHash` is stored as a 32-byte Binary attribute; only its lowercase hex encoding is used in the String locator key.
+
 ### 49.10 Retention and Cleanup
+
+この節のR-12 Cleanupは、Operation／History等の90日Retention Cleanupを定義する。MEMORY_EXPORTのArchive／専用DEK Cleanupはその対象処理ではなく、Operation終端化およびR-12の90日期限から独立したJob Lifecycleとして扱う。Export CleanupはArtifact Locator、DEKの非秘密参照、Archive削除結果、DEK破棄結果を保持し、両方のCleanup完了までCrypto Slotを解放しない。R-12のJob／Checkpoint、Owner／Epoch／Lease／FencingおよびRecoveryの基本パターンは再利用候補だが、Job構造の直接適用可否は未確定である。Export専用Due管理を別途要し、そのキー構造は未確定とする。
 
 Terminal Operationの論理`expiresAt`は終端から90日後。Operation / History / Checkpoint / 関連Execution記録には直接TTLを設定しない。Cleanup WorkerはDue Indexを月PartitionでQueryし、期限到来候補をStrong Readして再確認する。全Table Scanは使わない。専用Cleanup TableのJob / Due Indexは次のKeyを使う。
 

@@ -6,6 +6,43 @@
 - 基本方針：確定済みの決定事項を変更せず実装する
 - 注意：本書に記載された未決・矛盾・要確認事項を、実装エージェントの判断で確定してはならない
 
+## 0.2 Phase 2最終スコープ決定（2026-12-05）
+
+この節は既存R要件を削除せず、Phase 2と後続Phaseの適用範囲を示す。データ保全・整合性・障害時の安全停止と再開要件は維持する。本節および本書の最終スコープ記載を、Phase 2 Backendの実装基準とする。
+
+| 領域 | Phase 2 | 後続Phase |
+|---|---|---|
+| R-11 Audit Monitoring | Audit完全性の最低限、重大異常の安全停止、R-13通知 | 高度Metric、統計的異常検知、Dashboard、監視設定運用 |
+| R-12 Cleanup | Phase 2で扱うOperation/History/Binding/Memory/Relation/Preference/KW_V1データのみ。未解決状態・依存データの削除保護を維持 | Phase 2対象外の将来Data Type |
+| R-13 Recovery Notification | Notification Outbox / WorkerをBackend内で実行。通知対象・Severity・Recipient別状態・重複排除・Retry・保持・Pending/Stale検査・Claim/Fencingを含む | なし（通知チャネル等の詳細は別途設計） |
+| R-14 Runtime Isolation | Backend内Workerの永続状態、Fencing、Checkpoint、再起動後の安全な照合・再開 | Backendと独立したWorkerプロセス、Worker種別ごとの独立Runtime、高度Resource Isolation |
+| R-17 Backup / Restore | 手動暗号化Memory Backup / Restore。ローカル保存後、ユーザーが外部保管。暗号・検証・Restore安全制御を含む | 自動Backup、Cloud Backup、NAS自動二重保存、複数端末同期、Conversation History Backup |
+| External Audit Preservation | Audit永続化、Transactional Outbox、承認済みIntegrity検証、配送状態、Retry/Hold、重大異常の検知・記録 | 外部保全サービスとの自動連携、別マシンへの自動複製、高度な外部保全運用 |
+| R-19 Recovery Conversation | R-04/R-05の通常Conversation継続、Memory安全停止・再要求案内 | Recovery専用一時会話、Merge、専用UI |
+| 横断⑦/⑧ | Security/AuthorizationとPrivacy Permissionの最低限 | 高度なPolicy管理等。ただし未決事項の確定後に限る |
+
+Q1：A — ローカル保存＋ユーザーによる外部保管。Q2：A — Authentication / Authorization / Scope / Privacy Permissionの最低限をPhase 2で完成。Q3：B — Notification Outbox / WorkerまでPhase 2で実装。これらは確定判断として扱い、未決事項に戻さない。G-01-B契約は`security-design.md` §31.18〜31.19、物理キー・Transactionは`integrated/database-design.md` §49.9を参照する。
+
+### G-01 最終状態
+
+| Gate | 状態 |
+|---|---|
+| G-01-A Backup / Restore | 基本方針確定、詳細契約の整合確認 |
+| G-01-B Security / Privacy | 設計Gate CLOSED — §31.19でSystem Scope Event／`SYSTEM_SHA256_V1`／Security Payload／Legacy User互換を確定。実装Gate OPEN — Event/Outbox/Mapper/Verifier/Workerとテストは未実装 |
+| G-01-C Recovery Notification | 方針確定、R-13仕様に従って実装 |
+| G-01-D API Error Contract | 基本方針確定、既存仕様との整合確認 |
+
+Notification WorkerはBackend内で実行する。R-14のBackendと独立したWorkerプロセス、Worker種別ごとの独立Runtime、高度なResource Isolationは後続Phaseへ移す。
+
+External Audit PreservationはAudit永続化、Transactional Outbox、承認済みIntegrity検証、配送状態管理、Retry / Hold、重大異常の検知・記録をPhase 2に残す。外部保全サービスとの自動連携、別マシンへの自動複製、高度な外部保全運用は後続Phaseへ移す。Hash V1はコード上の実装と設計上の承認を分け、未承認であれば承認済みとして扱わない。
+
+### 変更履歴
+
+| 日付 | 変更 | 理由 |
+|---|---|---|
+| 2026-12-05 | Q1〜Q3、G-01最終状態、R-13 Backend内Worker、R-14独立プロセス後続化、External Audit PreservationのPhase 2境界を反映。 | 確定回答と最終適用範囲を実装基準として明確にするため。 |
+| 2026-12-06 | G-01-B最小統合を反映。Phase 1未認証操作とPhase 2 Session保護操作を分離し、Worker Credentialを実行元認証、SYSTEM_WORKERを論理Principalとして区別。System Scope Audit契約を§31.19で確定。 | 承認済み境界を維持し、設計Gateと実装Gateを分離するため。実装・検証は未完了。 |
+
 ---
 
 # 0. エージェントへの最重要指示
@@ -231,23 +268,23 @@ SK: <timestamp>#<auditId>
 - 重要AuditにはTransactional Outboxを採用する。
 - 業務データとAudit Outboxを同一DynamoDB Transactionで保存する。
 - DynamoDB Streamsを通常経路、定期Pollingを補完経路とする。
-- Event IDの一意性とOutbox状態で重複排除する。
+- Event IDとOutbox状態で重複を検出する。Event Putは完全PK/SKの未使用を条件とし、同一Event ID・異なるキーの全体一意性はこの条件だけでは保証しない。
 - Outbox Retryは最大5回。
-- 上限到達後はFAILEDとして保持し、管理者通知・手動再処理を行う。
+- 5回目のRetryが確定して失敗した場合はFAILEDとして保持し、管理者通知・手動再処理を行う。5枠消費後に結果不明または未配送の場合は失敗と断定せず、保留・照合して管理者対応とする。
 - 成功済みOutboxは7日保持。
 - FAILED Outboxは管理者解決まで削除しない。
 - Outboxは固定Shardに分散する。
 - 初期Shard数：8。
 - `shardId = hash(eventId) % 8`
 - Polling：5分間隔。
-- 1回あたり各Shard最大100件。
-- 最大4 Shard並列。
-- Shard単位の分散Lockを使用する。
+- 1 Worker・1 Polling・1 Shardあたり評価最大100件。COMPLETED / FAILED / Sequence待ち / 保留も含め、取得・評価・Claim・配送完了は別々に計測する。
+- 最大4 Shard並列はWorkerインスタンス単位であり、複数Worker全体の制限ではない。
+- Audit専用Shard Lockは使用しない。Outbox Itemの条件付きClaimと`claimEpoch`でFencingする。
 - Audit Event / Outboxの最大サイズ：64KB。
 - 64KB超過時に切り捨てない。
 - 64KB超過は関連業務処理の失敗とする。
 - S3保存等の代替方式は採用しない。
-- Throttling等はExponential Backoff + Jitterで最大5回Retryする。
+- Throttling等はAudit専用のExponential Backoff + Equal Jitterで初回配送を除き最大5回Retryする。指数上限は初回5秒、最大60秒とし、待機は上限の半分以上・上限未満から選ぶ。`nextRetryAt`は確定失敗時刻と待機時間から算出し、Clockと乱数源は注入可能とする。Polling経路では実際のRetry開始は次の5分Polling以降となる。
 - Mutable Sequence Counter / Audit Outbox / Delivery CursorはAudit Coordination Table、Audit Eventは専用Append-only Audit Event Tableに配置する。Key MapとTransaction境界は横断設計③およびdatabase-design.md §49.9を正とする。
 - Conversation業務TransactionはConversation + Audit Coordination、Memory業務TransactionはMemory + Audit Coordinationとし、ConversationとMemoryの業務Itemを同一Transactionへ含めない。
 
@@ -276,6 +313,8 @@ SK: <timestamp>#<auditId>
 
 ## R-11 Audit Monitoring
 
+**Phase 2範囲：** 高度なMetric収集、統計的異常検知、Dashboard、監視設定管理は後続Phase。Audit完全性の最低限と、重大な異常時の安全停止・R-13通知はPhase 2で維持する。
+
 - Outbox/Audit整合性、DynamoDBエラー率、Throttling、Latency、リソース状況を監視する。
 - 監視メトリクスは1分間隔で収集する。
 - 重大イベントは即時記録する。
@@ -302,6 +341,10 @@ SK: <timestamp>#<auditId>
 
 ## R-12 Operation Cleanup
 
+**Phase 2範囲：** CleanupはPhase 2で扱うOperation、History、Binding、Memory、Relation、Preference、KW_V1関連データに限定する。未解決Operation/Recovery/Hold/Restore依存を削除しない保護条件、Fencing、Checkpoint、再開・削除後検証は維持する。将来Data Typeは本Phaseの対象へ先行追加しない。
+
+R-12のOperation／History等のRetention Cleanup契約（終端後90日を含む）は維持し、MEMORY_EXPORTのArchive／専用DEK Cleanupを含めない。Export Artifact CleanupはOperationの終端化・Retentionと独立した処理、Job保持およびDue管理を持つ。R-12のJob／Checkpoint構造、Owner／Epoch／Lease／Fencing、Recoveryの基本パターンは再利用候補とするが、既存Job構造をExportへそのまま適用できるかは未確定である。Export専用Due管理のキー構造、Cleanup Retry間隔・上限も未確定とし、R-12の値を流用しない。
+
 - DynamoDB TTL＋定期Cleanupを併用する。
 - 終端状態・完了日時・関連データ整合性を確認して削除する。
 - 論理削除後に分割物理削除する。
@@ -326,6 +369,8 @@ SK: <timestamp>#<auditId>
 
 ## R-13 Recovery Notification
 
+**Phase 2必須。** Notification Outbox / Workerを実装し、WorkerはBackend内で実行する。通知対象、Severity、Recipient別状態、Recovery ID + Event IDによる重複排除、最大5回Retry、未送信・未解決状態の保持、Pending / Stale検査、Transactional Outbox、Claim / Lease / Fencingを含む既存要件を維持する。具体的な通知チャネルは別途設計する。
+
 - 通知対象はRecovery内容・重大度で決定する。
 - 通常の自動Recoveryは管理者向け。
 - ユーザー操作が必要、またはDISABLED遷移時はユーザーにも通知する。
@@ -346,7 +391,7 @@ SK: <timestamp>#<auditId>
 - 通知専用DynamoDBテーブル＋Auditテーブルに保存し、Event IDで関連付ける。
 - PENDING / SENDING / SENT / FAILEDに加え、Retry待ち・期限超過・手動対応待ちを管理する。
 - Recovery状態変更とOutboxイベント作成を同一Transactionで行う。
-- Streams＋Polling＋独立Notification Workerを使用する。
+- Streams＋Pollingを利用し、Notification WorkerはBackend内で実行する。Backendと独立したプロセス・Runtimeへの分離はR-14の後続Phase範囲とする。
 - Conditional Claim＋Lease＋Fencing Tokenで競合制御する。
 - 宛先側Idempotency Keyを利用する。未対応の場合は内部Event IDで重複排除する。
 - Exponential Backoff + Jitter、最大5回Retry。
@@ -355,6 +400,8 @@ SK: <timestamp>#<auditId>
 - 未完了・長時間滞留イベントを定期確認し、送信先結果と照合する。
 
 ## R-14 Runtime Isolation
+
+**Phase 2範囲：** Backendからの独立プロセス化・Worker単位のResource Isolationは後続Phase。Backend内Workerの永続状態、Lease/Fencing、Checkpoint、Backend再起動後の結果照合・安全な再開はR-01/R-05のPhase 2要件として残す。
 
 - WorkerはBackendと別プロセスに分離する。
 - Workerごとに独立停止・再起動可能とする。
@@ -432,9 +479,11 @@ SK: <timestamp>#<auditId>
 
 ## R-17 Backup Export / Restore
 
-Phase 2のBackup範囲は横断設計⑧ §9.4を優先し、手動の暗号化Memory Backup / Restoreのみとする。自動Backupは後続Phaseとし、Cloud同期・複数端末同期・Conversation History Backupは対象外とする。以下のR-17記述は、このPhase 2範囲に適用できる設計要件として扱う。日次・月次の自動生成、Retention世代管理、定期検証等の自動Backup運用は後続Phaseに適用する。
+Phase 2のBackup範囲は手動の暗号化Memory Backup / Restoreのみとする。自動Backup、Cloud Backup、NASへの自動二重保存、複数端末同期、Conversation History Backupは後続Phaseへ移す。手動操作に必要な暗号化、Archive検証、権限制御、Restore安全性と失敗時保護は維持する。日次・月次の自動生成、世代管理、定期検証等の自動運用は後続Phaseに適用する。保存先選択等の未決事項を独断で補わない。
 
 R-17側の決定：
+
+**Q1-A適用：** 手動Archiveはローカルに保存し、ユーザーが外部保管先へ保管する。システムによる自動Cloud保存・NAS等への自動複製は後続Phaseとする。外部保管先の具体仕様は推測で定めない。
 
 - Backup対象：Memory本体、Relation、Preference、KW_V1 Index、Index Spec Version。
 - Application-managed Logical Snapshotを採用する。
@@ -448,12 +497,8 @@ R-17側の決定：
 - DifferentialはINSERT / UPDATE / DELETE、対象ID、Before/After Version、Sequence、変更Data、Timestampを保持する。
 - Snapshot / Differential / Manifestの形式は手動Backupにも適用する。
 - 日次Full Snapshot、月次Generation、日次実行、日次30世代・月次12世代保持は自動Backup導入後の運用要件とする。
-- Local Disk＋External Storageに二重保存する。
-- Local保存後にExternalへ非同期Copyする。
-- Local / Externalの状態を個別管理する。
-- 両方のChecksum検証後にDual Save成功とする。
-- 初期External Targetは別LAN機器 / NAS。
-- 初期External StoreはFilesystem Mount。将来SFTP / HTTP / Cloudへ拡張可能なStorage Interfaceとする。
+- Local Disk＋External Storageへの自動二重保存、LocalからExternalへの非同期Copy、個別状態管理は後続Phaseへ移す。手動Export後の保存先・利用者による保管方法は関連API/UI契約に従い、未決事項を推測で固定しない。
+- Dual Saveの両Checksum検証、NAS/Filesystem Mountを含む初期External TargetおよびStorage Interfaceは後続Phaseの設計資産として保持する。
 - Temp Fileへ書き込み、Size / Checksum検証後にAtomic Renameする。
 - AES-256-GCMで暗号化する。
 - Master Key（KEK）＋GenerationごとのDEKを使用する。
@@ -464,10 +509,9 @@ R-17側の決定：
 - KDFはArgon2id。Random Salt・Version・Parameterを管理する。
 - Master Key Rotationは90日ごと＋緊急Rotation。
 - RotationはDEK Rewrapで行い、旧Keyは移行・検証完了まで保持する。
-- Backup生成時・Local保存後・External保存後にDecrypt / Read / Structure / Consistency / Manifestを検証する。定期検証と全Backupの24時間ごとの検証は自動Backup導入後に適用する。Restore Testは含めない。
+- 手動Exportで返却する完成ArchiveはDecrypt / Read / Structure / Consistency / Manifestを検証する。Local/External二重保存後検証、定期検証および全Backupの24時間ごとの検証は自動二重保存/自動Backup導入後に適用する。Restore前のArchive検証はPhase 2で必須。Restore Testは含めない。
 - Retry最大5回。恒久エラーは停止し、FAILEDを保持して管理者対応。
-- 最後の成功したDual Local+External SaveとVerificationから初期7日を超えた場合、Memory書き込みを停止する。Conversation Historyは継続する。
-- 猶予期間は管理者が安全範囲内で変更可能。変更をAuditする。
+- Dual Local+External Saveの成功時刻に基づく書き込み停止、管理者による猶予期間変更は自動二重保存導入後の運用要件として後続Phaseへ移す。
 - RetentionとRestorability / Dependencyを検証してから削除する。
 - 未解決Backup / Restore Generationは削除しない。
 - Restoreはユーザー単位が基本。Data Type単位の部分Restoreも可能だが、依存データが必要なら含めるか拒否する。
@@ -477,7 +521,7 @@ R-17側の決定：
 - Auto Rollbackを行う。失敗時は現行データを維持する。
 - Restore対象と関連データを検証する。最終確認はStrongly Consistent Read。
 - Adminのみ実行可能。再認証・理由・対象User / Generation / Data Type・最終確認・Audit必須。
-- Restore前に現行状態をLocal / ExternalへBackupし、検証してからRestore開始する。
+- Restore前に現行状態を手動暗号化Backupとして取得し、検証してからRestoreを開始する。自動Local / External二重保存は後続Phase。
 - Generation Version Pointer方式を使用する。
 - Active Generationをユーザー単位でConditional Updateする。
 - 通常検索はActive Generationのみ参照する。
@@ -486,7 +530,9 @@ R-17側の決定：
 
 ### R-17 / Export・Import運用の追加決定
 
-- Export OperationのSUCCESS確定は、生成完了時ではなくユーザーのダウンロードが正常完了した後とする。
+- Export受付は`POST /api/v1/memory-backups/export`、Generic Operation Bindingの必須Idempotency-Keyを用いた`202 Accepted`とする。同一Key / Requestは既存Operationへ収束し、異なるRequestは409とする。Export Reservationは同じOperation IDを参照し、別Operationを作成しない。
+- Operation内部状態`PROCESSING`をAPI上`RUNNING`と表示する。Archive生成後も`PROCESSING`を維持する。
+- Download Session方式CではBackendの転送正常終了とFlutterの完了通知を個別に記録し、両方の成功後だけSUCCESSとする。
 - ダウンロード中断はFAILEDとし、再開不可とする。再取得は新しいOperationを作成し、Export全体を再実行する。
 - Export対象Snapshotの取得Timeoutは30秒とする。
 - Export JSONはBackend管理の一時領域に暗号化して保存し、完了・失敗・期限切れ時に削除する。
@@ -520,6 +566,8 @@ R-17側の決定：
 - Recovery Verification・Audit保存まで完了した場合のみ正常完了とする。
 
 ## R-19 Recovery中の会話
+
+**Phase 2範囲：** Recovery専用の一時領域、会話Merge、専用UIは後続Phaseへ移す。R-04/R-05に定める通常Conversationの継続、Memoryの安全停止、Recovery後の再要求案内は維持する。Conversation History BackupはPhase 2対象外。
 
 - Recovery中も会話を継続する。
 - Recovery状態をユーザーへ通知する。
@@ -778,8 +826,8 @@ SK: <timestamp>#<auditId>
 - 重要業務データとOutboxを同一Transactionで保存する。
 - Outbox登録失敗時は関連業務処理をCommitしない。
 - Event IDは業務処理時に生成し、Retry・再配信でも変更しない。
-- Audit TableではEvent IDのConditional Putで重複排除する。
-- Audit保存後にOutboxを処理済みにする。
+- Audit Event Putは完全PK/SKの未使用を条件とし、既存Eventを上書きしない。同一Event ID・異なるキーの全体一意性はこの条件だけでは保証しない。
+- Audit Event Put・Outbox COMPLETED更新・Delivery Cursor更新を同一Transactionで確定する。
 - Worker停止後も重複登録しない。
 
 Outbox状態：
@@ -811,16 +859,21 @@ Outbox状態：
 
 - DynamoDB Streamsを通常配送経路とする。
 - PollingはFallback・未処理イベント再発見・配信漏れ補完に使う。
-- Polling：5分間隔、各Shard最大100件、最大4Shard並列。
+- Polling：5分間隔、Query Page Size 100。1 Worker・1 Polling・1 Shardあたり最大100件を評価し、最大4 ShardをWorkerインスタンス単位で並列処理する。
 - 初期Shard数：8。
+- `LastEvaluatedKey`でページを継続し、Shardごとにプロセス内Cursorを保持する。永続Scan Cursor、GSI、Audit専用Shard Lockは追加しない。厳密な公平性、再起動をまたぐ公平性と最大待機時間は保証しない。
 - StreamsとPollingで共通Claim機構を使う。
 - 同一Eventの二重処理を防止する。
+- Worker Instance UUIDをOwnerとし、Lease 60秒・Heartbeat 20秒。Claim成功ごとに`claimEpoch`を1増加する。`attemptCount`は初回を除くRetry枠で、通常の`RETRY_WAIT`からのRetry Claim成功時のみ増加する。Lease切れ再Claim・結果照合では増加しない。
+- 5枠消費後も照合目的の再Claimは可能だが、新しい配送Retryは行わない。5回目のRetry確定失敗はFAILEDとし、未配送・結果不明は保留・照合して管理者対応とする。
+- 分類不明・Transaction結果不明・整合性調査は既存`RETRY_WAIT`と`lastErrorCode`で区別する。保留コード、コード欠落、Retry時刻欠落は通常Claimしない。旧WorkerをFenceしてから照合し、照合不能なら自動配送しない。管理者解決・再開は認可と操作記録を必要とする。
+- 配送完了はEvent Put・Outbox COMPLETED更新・User Delivery Cursor更新の3 Actionを同一Transactionで行う。完全PK/SKと必要属性を照合し、既存Eventの上書きおよびEvent Putを省略した2 Action修復は禁止する。取消理由が不明、空、Action数と不一致または未知の場合はUNKNOWNとして保留する。
 
 ## 5.5 Audit保存障害
 
 - 業務データとOutboxのTransaction成功時点で業務処理は成立する。
 - Audit Tableへの転送失敗だけを理由に業務データをRollbackしない。
-- 最大5回Retryし、上限後はFAILED保持・管理者通知。
+- 初回配送を除き最大5回Retryし、5回目の確定失敗はFAILED保持・管理者通知。5枠消費後の未配送・結果不明は保留・照合して管理者対応とする。
 - Audit欠落の可能性はR-10 Gap Reconciliationへ連携する。
 - Memory機能への影響はSeverityと整合性リスクに応じて制御する。
 
@@ -845,7 +898,35 @@ Outbox状態：
 - 元データ・Hashを保持し、管理者が調査・修復判断する。
 - 修復履歴は新しいAudit Eventとして記録する。
 
-## 5.8 外部監査保全サービス
+#### Hash Version 1 仕様候補（未承認）
+
+以下を実装可能な候補として具体化する。記載内容は人間の承認前の候補であり、既存仕様の確定・承認を意味しない。
+
+- Canonical JSONはRFC 8785 (JCS)、Hash AlgorithmはSHA-256とする。JCS出力のUTF-8バイト列をHashし、小文字16進数で保存する。Version識別子候補は`JCS_SHA256_V1`。過去Versionの検証器は維持し、未知Versionは`UNSUPPORTED_VERSION`とする。
+- 固定メンバーは`eventId`, `userId`, `sequence`, `eventType`, `severity`, `actorType`, `actorId`, `targetType`, `targetId`, `operationId`, `recoveryId`, `correlationId`, `timestamp`, `schemaVersion`, `payload`。`eventHash`・`hashVersion`と運用管理属性は含めない。`eventId`, `userId`, `eventType`, `timestamp`, `sequence`, `schemaVersion`は必須。`severity`, Actor / Target, `recoveryId`等は任意とし、欠落とNULLをCanonical投影上のJSON `null`に統一する。`operationId`と`correlationId`の必須性はEvent Type別Payload Schemaに従う。
+- Payload Schema Version 1候補は`OPERATION_CREATED`と`OPERATION_PROCESSING_STARTED`に適用し、JSON Objectの必須文字列`operationId`, `correlationId`のみを許可する。両値はEvent本体の同名属性と一致必須。余分なプロパティ、NULL、重複キー、不正JSONは拒否し、JSON解析不能は`INVALID_EVENT`とする。未確認のEvent TypeやPayload形式を追加しない。生成時のJSON文字列手組みはエスケープ不備の可能性があるため、実装時はJSONライブラリで生成する。
+- `sequence`はCanonical投影上で10進文字列とし、Domainの`long`型とDynamoDBのNumber型は変更しない。
+- `timestamp`はEvent属性の完全値を使用し、UTC・ISO 8601・小数秒9桁固定で表す。`Instant`のナノ秒を保持し、丸め・切り捨ては行わず、不足桁はゼロ埋めする。DynamoDB Event Keyの既存ミリ秒精度形式は変更しない。Unicode正規化は行わない。
+- EventとSnapshotには同一の`eventHash`と`hashVersion`を保存し、Hashは両者の永続化前に生成する。2属性はペアとして管理し、片方のみ存在する状態は不整合。Event / Snapshot間の不一致は正常配送不可、未知Versionは`UNSUPPORTED_VERSION`とする。
+- 既存Hashを本候補準拠とみなさず、一括再計算・書換えをしない。正式仕様承認後の新規Eventから適用する。Hash未設定Eventは`VALID`とせず、既存Eventの再計算は独立した信頼できる証拠がある場合のみ検討する。
+
+**残る判断事項:** 本候補への人間の承認、実DBの既存データ分布・移行対象件数、独立した信頼できる証拠の要件。Payload Schema Version 1は現行Factoryで確認できた2 Event Typeだけを対象とし、他形式の既存データが見つかった場合は推測で包含せず別途判断する。Hash未検証配送は本番で許可しない。
+
+## 5.8 Audit Outbox Workerの確定実装契約
+
+Audit Outboxは`PENDING → PROCESSING → COMPLETED`、または確定障害に伴う`RETRY_WAIT` / `FAILED`で処理する。`RETRY_WAIT`は一時Retryと保留の双方に使い、保留コード・未知/欠落コード・`nextRetryAt`欠落を通常Retryしない。初回配送はRetry回数に含めず、Retry Claim成功時のみ`attemptCount`を増やし、最大5回とする。5回目の確定失敗は`FAILED`、結果不明・未配送は保留し、FAILEDは管理者解決待ちとする。
+
+障害分類は例外クラスだけで決めず、DynamoDB応答、Cancellation Reasons、処理結果の確実性に基づく。一時的障害は最大5回Retry、恒久的障害は`FAILED`、結果不明は保留してFence後にReconciliation、整合性異常は保留して管理者調査とする。`ConditionalCheckFailed`は`NOT_ELIGIBLE`として状態を再評価する。Transaction取消理由がAction数と一致しない、空、未知、または不明なら自動Retryせず保留する。
+
+Retry BackoffはAudit専用Equal Jitter。指数上限は5/10/20/40/60秒、待機時間は上限の半分以上かつ上限未満とし、Clockと乱数源を注入する。Lease切れ再Claim・Reconciliation ClaimではRetry回数を増加させない。
+
+DeliveryはEvent Put、Outbox `COMPLETED`更新、Delivery Cursor更新の3 Actionを単一Transactionで確定する。Owner、Epoch、Lease、`claimPurpose=DELIVERY`、Sequence / Cursor条件を検証し、Event Putを省略する修復は禁止する。Transaction結果不明、Event/Outbox/Cursorの不一致、照合不能では自動配送しない。旧WorkerをFenceした後にEvent・Outbox・Cursorを照合する。
+
+Pollingは5分間隔で固定8 Shard、Query Page Size 100、1 Worker・1 Polling・1 Shardあたり最大100件評価、Workerインスタンスごと最大4 Shard並列とする。StreamsとPollingは同一Claim機構を使う。GSI、Shard Lock、永続Scan Cursor、新しいStateは追加しない。Event HashのCanonical JSON仕様・検証が未確定の間は本番配送を有効化しない。管理者認可・操作記録・復旧機能が未実装の間は自動復旧しない。
+
+## 5.9 外部監査保全サービス
+
+**Phase 2適用範囲：** Auditの永続化、Transactional Outbox、承認済みIntegrity検証、配送状態管理、Retry / Hold、重大な異常の検知・記録はPhase 2に残す。外部監査保全サービスとの自動連携、別マシンへの自動複製、高度な外部保全運用は後続Phaseへ移す。本節の詳細要件は後続Phase向け設計資産として保持する。Audit Hash V1は実装状況と設計承認状態を分離し、未承認なら承認済み扱いしない。
 
 - Audit EventのHashをDynamoDBとは独立したサービスへ保存する。
 - Alice Backend / Audit Workerとは別プロセス・コンテナ。
@@ -964,12 +1045,28 @@ Audit Event Schemaの主要項目：
 
 ### 7.5 Manual Export / Import Operation
 
-- Export OperationのSUCCESS確定はユーザーのダウンロード正常完了後とする。
-- ダウンロード中断はFAILEDとし、再開不可。新OperationでExport全体を再実行する。
+- Export受付はGeneric Operation Bindingを正本とするIdempotency-Key必須の`202 Accepted`。新規受付ではOperation、Binding、Crypto Slot、Snapshot / Export Reservationを単一Transactionで作成する。同一KeyのBinding照合を先に行い、同一RequestはReplay、異なるRequestは409。新規受付のCrypto Slot競合時はTransaction全体を取り消しOperation / Bindingを残さず409とする。Export Reservationは同じOperation IDを参照し、新しいOperationを作らない。
+- Operation内部`PROCESSING`をAPI上`RUNNING`とする。Archive Seal後も`PROCESSING`のままDownload Sessionを待つ。
+- Download Session方式CはBackend転送正常終了とFlutter完了通知の両方を要件とし、二結果が成功した場合のみSUCCESSを確定する。各結果はVersion／Owner／Fencing条件で別々に永続化し、重複成功通知のみ冪等に扱う。
+- Backend転送正常終了とFlutter完了通知の両方が永続化された時点でSUCCESSとする。転送失敗・中断・Snapshot期限切れまたは期限内通知未着はFAILEDとし、転送を再開しない。再試行は新OperationでExport全体を実行する。
 - Snapshot取得Timeoutは30秒。
-- Export JSONはBackend管理一時領域へ暗号化保存し、完了・失敗・期限切れ時に削除する。
-- Backup KEK / DEK基盤を再利用し、Exportごとに専用DEKを用いる。データ削除と同時にDEKを破棄する。
+- Export JSONは既存の暗号化Temp File／Size・Checksum検証／Atomic Rename境界へ保存する。Artifact LocatorはBackend内部だけで保持し、APIへ公開しない。専用一時領域の設定、プロセス権限、Path検証および削除確認を適用する。物理保存先・Locator形式・OS権限値は未確定とし、Restore専用Directory / Quotaを流用しない。
+- Backup KEK / DEK基盤を再利用し、Exportごとに専用DEKを用いる。Operation終端化とCleanupを分離し、Archive削除とDEK破棄を個別記録・再試行する。双方の完了までCrypto Controlを`CLEANUP_PENDING`に保持し、新Exportへ再利用しない。Cleanup失敗でOperation結果を変更しない。
 - Import検証は可能な限りエラーを集約する。エラー時はFAILED、Staging Generation破棄とし、部分Importを行わない。
+
+#### 7.5.1 Export Download Worker / Recovery / Cleanup
+
+Workerは既存Operation Pending Poller／Queue Claim／Distributed Lockを使い、Owner、Fencing Token、Lease、Operation Versionを状態変更・Checkpoint確定時に検証する。Memory Snapshot取得（30秒上限）、Strict Export JSON v1検証、Backup KEK/DEK基盤による専用DEKの発行、暗号化Temporary Artifact作成・Sealまで実行し、Seal後はOperationを`PROCESSING`に保つ。Download Session発行・単回Archive転送・Flutter完了通知はAPI層から同じOperation／Session永続状態へ接続する。
+
+受付時はGeneric Binding、Operation、Crypto Slot、Snapshot / Export Reservationを一つのTransactionで確定する。既存Binding ReplayをCrypto Slot競合より優先し、新規RequestのSlot競合ではOperation / Bindingを残さない。
+
+Download Sessionの期限はSnapshot Metadataの既存固定15分期限をExport上限として共用する。転送開始前かつSnapshot有効中に限りSession再発行を許し、転送開始後は再発行・再開しない。転送成功とFlutter通知の双方を条件付きで永続化した時点でOperationをSUCCESSにし、転送失敗・中断・期限切れまたは期限内の通知未着でFAILEDにする。転送中停止および転送成功記録前の停止は結果不明として扱い、既存Lock Lease満了後にRecoveryが照合して失敗側へ確定する。転送成功記録後の停止はSnapshot期限まで通知を待ち、期限切れでFAILEDにする。新しいRecovery猶予は設けない。15分が実際のダウンロードに十分かは未検証である。
+
+Snapshot、暗号化Artifact、Crypto Control、Operation Binding、Cleanup JobおよびLockを再起動時にStrong照合する。OperationのSUCCESS／FAILEDとCleanup状態は独立させる。TXL-027でOperation終端とCleanup要求を記録し、Archive削除・専用DEK破棄はTransaction外で個別に実行する。各結果をTXL-028で永続化し、双方の削除確認までCrypto Controlを`CLEANUP_PENDING`に保つ。R-12のJob／Checkpoint、Owner／Epoch／Lease／FencingおよびRecoveryの基本パターンを再利用候補とし、Export Artifact Cleanup自体はR-12 Operation Retention Cleanupから独立させる。Export専用Job保持とDue管理を設け、TXL-029でCleanup完了とCrypto Slot解放を確定する。既存R-12 Job構造をそのまま適用できるか、Export専用Due管理のキー構造、Cleanup Retry間隔・上限・最終状態、Artifact物理保存先・Locator形式は未確定である。
+
+未検証事項はSnapshot既存15分期限の運用妥当性、Artifact物理保存先・Locator形式、R-12 Cleanup Job／Due IndexのExport独立Cleanupへの適合性、Cleanup Retry間隔・上限・最終運用状態である。Cleanup失敗中はCrypto Controlを`CLEANUP_PENDING`に維持し、Operation結果を変えず、新Exportへ再利用しない。
+
+Integration Testでは、Idempotency Replay／409、既存Operation ID参照、Snapshot境界・30秒Timeout、暗号化Artifact、Download SessionのUser／Device／Operation束縛、転送／通知の両順序、重複・競合通知、切断、Session期限切れ、Process停止後のRecovery、Fencing不一致、Artifact／DEK Cleanup成功・失敗、Audit／History／Transaction整合性を確認する。
 
 # 8. 横断設計⑥ Data Lifecycle / Retention Model
 
@@ -1054,24 +1151,22 @@ Audit Event Schemaの主要項目：
 
 ## 9.2 Identity
 
-- Alice独自認証基盤をIdentityのAuthorityとする。
+- Alice Backendを固定OWNERのIdentity Authorityとする。利用者は1名、User IDは固定し、登録・切替・複数OWNERは提供しない。
 - 認証と認可を分離する。
 - 保護対象操作はすべてサーバー側で認可する。
 - 人間主体と機械主体を分離する。
-- 主体区分：Owner / Admin / User / Worker。
+- Phase 2の論理Principalは`OWNER`と共通`SYSTEM_WORKER`。UserはBackendがPrincipalから導出するScopeであり、Admin Roleやcross-user Scopeを追加しない。
 - Workerは人間の権限を継承しない。
-- Workerごとに専用の機械主体Credentialを使用する。
+- WorkerごとのMachine Credentialは実行元の認証に使用する。認可上の論理Principalは共通`SYSTEM_WORKER`とし、Backendが処理種別からCapabilityを決定する。Credentialごとに許可するWorker処理を制限し、RequestからCapabilityを任意指定させない。Human Session / OWNER / Privacy Permissionを継承させない。
 - 表示名・メールアドレス等の変更可能属性を権限主体IDにしない。
 
 ## 9.3 Authentication
 
-- Passkeyを人間向け主要認証方式として扱う。
-- サーバーは生体情報・端末PINを取得・保存しない。
-- Recovery Keyはアカウント回復用であり、通常ログイン用PasswordやAccess Tokenの代用にしない。
-- Recovery Keyは作成時に一度だけ安全に表示する。
-- Access TokenとRefresh Tokenを分離する。
-- Tokenは短期利用・Rotation・失効可能性を前提とする。
-- Secret、Token、Recovery KeyをURL、分析Log、Crash Reportへ載せない。
+- Apple Passkey / WebAuthn、OAuth Provider、別途の人間認証を使用しない。
+- Allowed Device CredentialをOWNER利用許可の根拠とし、Human Session発行時に既存の検証処理を通す。
+- 初回・追加端末登録、Rotate、Revoke、全端末紛失時の復旧はMac mini Local Administrationで実施する。既存端末承認やPublic Pairing APIは追加しない。
+- Human Sessionは256-bit Opaque Token、SHA-256 Digestのみ保存、12時間固定期限、Userあたり最大5件、Refresh Tokenなし、Sliding Expirationなし、サーバー側失効を維持する。
+- Token原文、Digest Key、SecretをURL、分析Log、Crash Reportへ載せない。
 
 ## 9.4 Authorization
 
@@ -1274,8 +1369,8 @@ Q21-A：
 | Audit Outbox Retry           | 最大5 Retry            |
 | Execution Outbox Retry       | 最大5 Retry            |
 | Outbox Polling               | 5分                  |
-| Polling件数                    | 1Shard最大100件        |
-| Polling並列                    | 最大4Shard            |
+| Audit Polling評価件数            | 1 Worker・1 Polling・1 Shard最大100件 |
+| Audit Polling並列               | Worker単位で最大4 Shard |
 | 初期Outbox Shard               | 8                   |
 | Relation整合性検査                | 24時間ごと              |
 | Audit Gap検査                  | 24時間ごと              |
@@ -1304,7 +1399,7 @@ Q21-A：
 
 ## 12.1 解決済みのBackup範囲
 
-Phase 2は手動暗号化Memory Backup / Restoreのみ。自動Backupは後続Phaseであり、Cloud同期・複数端末同期・Conversation History BackupはPhase 2対象外。Memory / Relation / Preference / KW_V1 Index / Index Spec VersionをBackup対象とする。R-17 / 横断設計⑤の暗号化・保存・Restore契約のうち手動操作に必要な部分をPhase 2に適用し、日次・月次実行、世代Retention、定期検証などの自動運用要件は自動Backup導入時に適用する。R-19のRecovery会話一時保存・統合・検証・削除の契約は維持し、通常Conversation History Backupを含意しない。
+Phase 2は手動暗号化Memory Backup / Restoreのみ。自動Backup、Cloud Backup、NASへの自動二重保存、複数端末同期、Conversation History Backupは後続Phase。Memory / Relation / Preference / KW_V1 Index / Index Spec VersionをBackup対象とする。暗号化・Archive検証・Restore安全制御は手動操作に必要な範囲でPhase 2に適用し、自動世代運用・二重保存・定期検証は後続Phase。R-19 Recovery専用の一時会話領域・Mergeは後続Phaseだが、通常Conversation継続とMemory安全停止は維持する。
 
 ## 12.2 R-01 / R-06
 
@@ -1345,10 +1440,8 @@ Phase 2は手動暗号化Memory Backup / Restoreのみ。自動Backupは後続Ph
 
 ⑦は統合草案であり、以下は要実装時確認。
 
-- Alice独自認証基盤の具体構成。
-- 外部IdP併用可否。
-- Passkey / Recovery Keyの具体仕様。
-- Access / Refresh Token形式・期限・Rotation・失効範囲。
+- 固定OWNER User IDをConfigurationへ安全に設定する具体手段。
+- Device CredentialからSession発行・SessionとのDevice ID / Credential Version結合を行うApplication / API実装。
 - RBAC / Scopeの具体定義。
 - Policy Registryの保管場所・変更・承認・配布方式。
 - Secret Store / KMS / HSMの採用方式。

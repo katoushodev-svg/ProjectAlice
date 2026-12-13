@@ -16,7 +16,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 @Component
-@Order(Ordered.HIGHEST_PRECEDENCE + 1)
+@Order(Ordered.HIGHEST_PRECEDENCE + 2)
 public final class RequestBodyLimitFilter extends OncePerRequestFilter {
     private final long limit;
     public RequestBodyLimitFilter(@Value("${alice.api.conversation.max-request-body-size:131072}") long limit) {
@@ -24,13 +24,16 @@ public final class RequestBodyLimitFilter extends OncePerRequestFilter {
         this.limit = limit;
     }
     @Override protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !"POST".equals(request.getMethod()) || !"/api/v1/conversation/messages".equals(request.getRequestURI());
+        return !"POST".equals(request.getMethod())
+                || !("/api/v1/conversation/messages".equals(request.getRequestURI())
+                || "/api/v1/memory-backups/export".equals(request.getRequestURI()));
     }
     @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
+        long requestLimit = "/api/v1/memory-backups/export".equals(request.getRequestURI()) ? 4_096L : limit;
         long length = request.getContentLengthLong();
-        if (length > limit) { sendTooLarge(request,response); return; }
-        try { chain.doFilter(new LimitedRequest(request,limit),response); }
+        if (length > requestLimit) { sendTooLarge(request,response); return; }
+        try { chain.doFilter(new LimitedRequest(request,requestLimit),response); }
         catch (PayloadTooLargeIOException tooLarge) { sendTooLarge(request,response); }
     }
     private static void sendTooLarge(HttpServletRequest request,HttpServletResponse response) throws IOException {

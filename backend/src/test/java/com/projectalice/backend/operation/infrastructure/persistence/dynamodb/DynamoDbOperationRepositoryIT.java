@@ -119,6 +119,10 @@ class DynamoDbOperationRepositoryIT {
 
         assertThrows(OperationRepository.IdempotencyConflictException.class,
                 () -> operationRepository.create(initial, "raw-key", "digest-b", lease, at));
+        OperationChange differentType = Operation.create(OperationId.generate(), userId,
+                "MEMORY_RESTORE", "corr-1", at);
+        assertThrows(OperationRepository.IdempotencyConflictException.class,
+                () -> operationRepository.create(differentType, "raw-key", "digest-a", lease, at));
 
         Operation pending = operationRepository.find(operationId, userId).orElseThrow();
         OperationChange started = operationRepository.startProcessing(pending, lease, at.plusSeconds(1));
@@ -283,9 +287,9 @@ class DynamoDbOperationRepositoryIT {
         client.updateItem(update);
 
         OperationChange replacement = Operation.create(OperationId.generate(), userId,
-                "MEMORY_EXPORT", "corr-reuse-new", at.plusSeconds(1));
+                "MEMORY_RESTORE", "corr-reuse-new", at.plusSeconds(1));
         OperationRepository.CreateResult reused = operationRepository.create(replacement,
-                "reuse-key", "reuse-digest", lease, at.plusSeconds(1));
+                "reuse-key", "different-request-digest", lease, at.plusSeconds(1));
         assertFalse(reused.replayed());
         assertEquals(2, auditRepository.findSequence(userId).orElseThrow().lastSequence());
         assertTrue(operationRepository.find(reused.operation().operationId(), userId).isPresent());
