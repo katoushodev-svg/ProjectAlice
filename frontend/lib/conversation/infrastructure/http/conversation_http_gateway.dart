@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../../../app/app_configuration.dart';
@@ -41,13 +42,49 @@ final class ConversationHttpGateway implements ConversationGateway {
   Uri get _messagesUri =>
       _configuration.baseUrl.resolve('/api/v1/conversation/messages');
 
+  static String _diagnosticUri(Uri uri) =>
+      '${uri.scheme}://${uri.host}:${uri.port}${uri.path}';
+
+  static void _logRequest(String operation, Uri uri) {
+    debugPrint(
+      '[Alice][HTTP] request operation=$operation '
+      'scheme=${uri.scheme} host=${uri.host} port=${uri.port} path=${uri.path}',
+    );
+  }
+
+  static void _logResponse(String operation, int statusCode) {
+    debugPrint(
+      '[Alice][HTTP] response operation=$operation status=$statusCode',
+    );
+  }
+
+  static void _logException(
+    String operation,
+    Uri uri,
+    Object error,
+    StackTrace stackTrace,
+  ) {
+    final safeMessage = error.toString().replaceAll(
+      uri.toString(),
+      _diagnosticUri(uri),
+    );
+    debugPrint(
+      '[Alice][HTTP] exception operation=$operation '
+      'type=${error.runtimeType} message=$safeMessage\n$stackTrace',
+    );
+  }
+
   @override
   Future<GatewayResult<Conversation?>> getConversation() async {
+    const operation = 'initialLoad';
+    final uri = _conversationUri;
     try {
+      _logRequest(operation, uri);
       final response = await _client.get(
-        _conversationUri,
+        uri,
         headers: const <String, String>{'Accept': 'application/json'},
       );
+      _logResponse(operation, response.statusCode);
 
       if (response.statusCode == HttpStatus.notFound) {
         final bytes = response.bodyBytes;
@@ -102,28 +139,32 @@ final class ConversationHttpGateway implements ConversationGateway {
       return GatewaySuccess<Conversation?>(
         ConversationApiMapper.toConversation(dto),
       );
-    } on ApiContractException {
+    } on ApiContractException catch (error, stackTrace) {
+      _logException(operation, uri, error, stackTrace);
       return GatewayFailure<Conversation?>(
         ConversationFailure(
           category: ConversationFailureCategory.protocolViolation,
           operation: ConversationOperation.initialLoad,
         ),
       );
-    } on SocketException {
+    } on SocketException catch (error, stackTrace) {
+      _logException(operation, uri, error, stackTrace);
       return GatewayFailure<Conversation?>(
         ConversationFailure(
           category: ConversationFailureCategory.networkUnavailable,
           operation: ConversationOperation.initialLoad,
         ),
       );
-    } on TimeoutException {
+    } on TimeoutException catch (error, stackTrace) {
+      _logException(operation, uri, error, stackTrace);
       return GatewayFailure<Conversation?>(
         ConversationFailure(
           category: ConversationFailureCategory.responseTimeout,
           operation: ConversationOperation.initialLoad,
         ),
       );
-    } catch (_) {
+    } catch (error, stackTrace) {
+      _logException(operation, uri, error, stackTrace);
       return GatewayFailure<Conversation?>(
         ConversationFailure(
           category: ConversationFailureCategory.unknown,
@@ -138,6 +179,7 @@ final class ConversationHttpGateway implements ConversationGateway {
     int limit = 50,
     String? cursor,
   }) async {
+    var uri = _messagesUri;
     try {
       if (limit < 1 || limit > 100) {
         return GatewayFailure<MessagePage>(
@@ -153,12 +195,15 @@ final class ConversationHttpGateway implements ConversationGateway {
         ...?(cursor == null ? null : {'cursor': cursor}),
       };
 
-      final uri = _messagesUri.replace(queryParameters: queryParameters);
+      uri = _messagesUri.replace(queryParameters: queryParameters);
+      final operation = cursor == null ? 'initialLoad' : 'pagination';
 
+      _logRequest(operation, uri);
       final response = await _client.get(
         uri,
         headers: const <String, String>{'Accept': 'application/json'},
       );
+      _logResponse(operation, response.statusCode);
 
       if (response.statusCode != HttpStatus.ok) {
         return GatewayFailure<MessagePage>(
@@ -217,28 +262,52 @@ final class ConversationHttpGateway implements ConversationGateway {
           category: 'invalidPaginationInvariant',
         );
       }
-    } on ApiContractException {
+    } on ApiContractException catch (error, stackTrace) {
+      _logException(
+        cursor == null ? 'initialLoad' : 'pagination',
+        uri,
+        error,
+        stackTrace,
+      );
       return GatewayFailure<MessagePage>(
         ConversationFailure(
           category: ConversationFailureCategory.protocolViolation,
           operation: ConversationOperation.pagination,
         ),
       );
-    } on SocketException {
+    } on SocketException catch (error, stackTrace) {
+      _logException(
+        cursor == null ? 'initialLoad' : 'pagination',
+        uri,
+        error,
+        stackTrace,
+      );
       return GatewayFailure<MessagePage>(
         ConversationFailure(
           category: ConversationFailureCategory.networkUnavailable,
           operation: ConversationOperation.pagination,
         ),
       );
-    } on TimeoutException {
+    } on TimeoutException catch (error, stackTrace) {
+      _logException(
+        cursor == null ? 'initialLoad' : 'pagination',
+        uri,
+        error,
+        stackTrace,
+      );
       return GatewayFailure<MessagePage>(
         ConversationFailure(
           category: ConversationFailureCategory.responseTimeout,
           operation: ConversationOperation.pagination,
         ),
       );
-    } catch (_) {
+    } catch (error, stackTrace) {
+      _logException(
+        cursor == null ? 'initialLoad' : 'pagination',
+        uri,
+        error,
+        stackTrace,
+      );
       return GatewayFailure<MessagePage>(
         ConversationFailure(
           category: ConversationFailureCategory.unknown,

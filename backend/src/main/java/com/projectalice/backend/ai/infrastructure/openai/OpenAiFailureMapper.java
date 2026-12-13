@@ -10,9 +10,24 @@ import com.projectalice.backend.ai.application.model.AiGenerationFailure;
 import java.io.InterruptedIOException;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 
 /** Maps provider failures to fixed, sanitized Application failures. Raw messages are never exposed. */
 final class OpenAiFailureMapper {
+    private static final Logger LOGGER = LoggerFactory.getLogger(OpenAiFailureMapper.class);
+    private static final Set<String> ALLOWED_PROVIDER_ERROR_CODES = Set.of(
+            "invalid_api_key",
+            "credit_balance_exhausted",
+            "rate_limit_exceeded",
+            "slow_down",
+            "organization_spend_limit_exceeded",
+            "project_spend_limit_exceeded",
+            "api_key_spend_limit_exceeded",
+            "organization_usage_limit_exceeded",
+            "server_is_overloaded");
 
     private OpenAiFailureMapper() {
     }
@@ -34,6 +49,9 @@ final class OpenAiFailureMapper {
             return e;
         }
         if (throwable instanceof OpenAIServiceException e) {
+            String providerCode = safeProviderErrorCode(e.code().orElse(null));
+            LOGGER.warn("OpenAI HTTP error requestId={} httpStatus={} providerErrorCode={}",
+                    MDC.get("requestId"), e.statusCode(), providerCode);
             return new AiGenerationException(fromStatus(e.statusCode()));
         }
         if (throwable instanceof OpenAIIoException e) {
@@ -44,6 +62,12 @@ final class OpenAiFailureMapper {
             return exception(AiFailureCategory.PROTOCOL);
         }
         return exception(AiFailureCategory.UNEXPECTED);
+    }
+
+    static String safeProviderErrorCode(String providerCode) {
+        return providerCode != null && ALLOWED_PROVIDER_ERROR_CODES.contains(providerCode)
+                ? providerCode
+                : "UNKNOWN";
     }
 
     /** Retry targets: network connection failure, HTTP 408, 429 and 5xx only. */

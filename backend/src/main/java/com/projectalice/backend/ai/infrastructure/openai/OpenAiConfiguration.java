@@ -11,12 +11,16 @@ import com.projectalice.backend.ai.application.port.TextGenerationProvider;
 import java.time.Clock;
 import java.util.random.RandomGenerator;
 import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 @Configuration(proxyBeanMethods = false)
 public class OpenAiConfiguration {
+    private static final Logger LOGGER = LoggerFactory.getLogger(OpenAiConfiguration.class);
 
     @Bean
     OpenAiSettings openAiSettings(
@@ -68,7 +72,9 @@ public class OpenAiConfiguration {
     }
 
     static OpenAIClient createClient(String apiKey) {
-        if (apiKey == null || apiKey.isBlank()) {
+        boolean configured = apiKey != null && !apiKey.isBlank();
+        LOGGER.info("OpenAI API key configured={} requestId={}", configured, MDC.get("requestId"));
+        if (!configured) {
             throw new AiGenerationException(new AiGenerationFailure(
                     AiFailureCategory.AUTHENTICATION_OR_CONFIGURATION,
                     "AI provider is not configured.",
